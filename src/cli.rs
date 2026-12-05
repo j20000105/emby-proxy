@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const HELP: &str = "emby-proxy [--config FILE] [--check-config]\n\
+pub const HELP: &str = "emby-proxy [--config FILE] [--check-config|--check-config-json]\n\
 emby-proxy [--config FILE] reload [--socket PATH]\n\
 emby-proxy [--config FILE] route list|get HOST|add HOST URL|update HOST URL|delete HOST\n\
 emby-proxy [--config FILE] default [URL]\n\
@@ -35,7 +35,9 @@ pub fn parse() -> Result<Args> {
             "--socket" => {
                 parsed.socket = Some(args.next().context("--socket requires a path")?.into())
             }
-            "--version" | "--help" | "--check-config" => parsed.command.push(arg),
+            "--version" | "--help" | "--check-config" | "--check-config-json" => {
+                parsed.command.push(arg)
+            }
             value if value.starts_with('-') => bail!("unknown option: {value}"),
             _ => parsed.command.push(arg),
         }

@@ -56,6 +56,7 @@ def main():
     parser.add_argument("--origin", required=True)
     parser.add_argument("--passthrough-domain", action="append", default=[])
     parser.add_argument("--follow-domains", nargs="*", default=None)
+    parser.add_argument("--credential-carrier", choices=("header", "query", "authorization", "metadata"), default="header")
     args = parser.parse_args()
     args.passthrough_domain = [domain.lower().removesuffix(".") for domain in args.passthrough_domain]
     if args.follow_domains is not None:
@@ -69,6 +70,15 @@ def main():
     query = urllib.parse.urlencode({"Static":"true", "DeviceId":fixture["device_id"], "MediaSourceId":fixture["media_source_id"]})
     path = "/Videos/" + urllib.parse.quote(fixture["item_id"], safe="") + "/stream?" + query
     authenticated = {"X-Emby-Token":fixture["token"], "User-Agent":"emby-proxy-verification/1.0"}
+    if args.credential_carrier == "query":
+        authenticated.pop("X-Emby-Token")
+        path += "&api_key=" + urllib.parse.quote(fixture["token"], safe="")
+    elif args.credential_carrier == "authorization":
+        authenticated.pop("X-Emby-Token")
+        authenticated["X-Emby-Authorization"] = 'Emby Token="' + fixture["token"] + '"'
+    elif args.credential_carrier == "metadata":
+        authenticated["Authorization"] = 'MediaBrowser Client="Proxy verification", Device="Test"'
+
     for label, byte_range in [("start", "bytes=0-65535"), ("seek", "bytes=1048576-1114111"), ("tail", "bytes=-65536")]:
         headers = {**authenticated, "Range":byte_range}
         status, response_headers, _ = fetch(args.origin + path, headers)

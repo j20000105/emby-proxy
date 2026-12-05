@@ -13,6 +13,7 @@ use std::{
 pub struct Config {
     pub listen: SocketAddr,
     pub default_upstream: String,
+    pub playback_auth_url: String,
     pub routes: HashMap<String, String>,
     pub log_directory: String,
     pub log_retention_days: u16,
@@ -34,6 +35,7 @@ impl Default for Config {
             listen: "0.0.0.0:80".parse().unwrap(),
             // An unset upstream is invalid; parse() requires an explicit origin.
             default_upstream: String::new(),
+            playback_auth_url: String::new(),
             routes: HashMap::new(),
             log_directory: "logs".into(),
             log_retention_days: 30,
@@ -135,6 +137,8 @@ impl Config {
             "missing required configuration: default_upstream; set it to an HTTP(S) origin"
         );
         origin(&config.default_upstream)?;
+        config.playback_auth_url = config.playback_auth_url.trim().to_owned();
+        config.playback_auth_endpoint()?;
         let mut routes = HashMap::new();
         for (host, upstream) in &config.routes {
             let host = normalize_host(host).context("invalid route host")?;
@@ -187,6 +191,25 @@ impl Config {
             Some(domains) => !matches_redirect_domain(target, domains),
             None => matches_redirect_domain(target, &self.redirect_passthrough_domains),
         }
+    }
+
+    pub fn playback_auth_endpoint(&self) -> Result<Option<Url>> {
+        if self.playback_auth_url.is_empty() {
+            return Ok(None);
+        }
+        let url = Url::parse(&self.playback_auth_url)
+            .map_err(|_| anyhow::anyhow!("invalid playback_auth_url"))?;
+        anyhow::ensure!(
+            (url.scheme() == "https" || (self.allow_private_upstreams && url.scheme() == "http"))
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && crate::network::allowed_url(&url, self.allow_private_upstreams),
+            "playback_auth_url must be an allowed HTTPS URL without credentials, query or fragment"
+        );
+        Ok(Some(url))
     }
 
     pub fn validate_reload(&self, next: &Self) -> Result<()> {
@@ -439,5 +462,57 @@ mod tests {
             .unwrap()
             .validate_reload(&config)
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod playback_auth_tests {
+    use super::*;
+
+    #[test]
+    fn optional_auth_url_is_explicit_and_rejects_unsafe_or_credential_bearing_values() {
+        let base = "default_upstream=\"https://origin.example.com\"\n";
+        assert!(
+            Config::parse(base)
+                .unwrap()
+                .playback_auth_endpoint()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Config::parse(&format!("{base}playback_auth_url=\" \"\n"))
+                .unwrap()
+                .playback_auth_endpoint()
+                .unwrap()
+                .is_none()
+        );
+        for url in [
+            "http://auth.example.com/check",
+            "https://127.0.0.1/check",
+            "https://user:private-marker@auth.example.com/check",
+            "https://auth.example.com/check?token=private-marker",
+            "https://auth.example.com/check#private-marker",
+            "file:///private-marker",
+        ] {
+            let err = Config::parse(&format!("{base}playback_auth_url={url:?}\n")).unwrap_err();
+            assert!(!err.to_string().contains("private-marker"));
+        }
+        let enabled = Config::parse(&format!(
+            "{base}playback_auth_url=\"https://auth.example.com/check\"\n"
+        ))
+        .unwrap();
+        assert!(enabled.playback_auth_endpoint().unwrap().is_some());
+        assert!(
+            Config::parse(base)
+                .unwrap()
+                .validate_reload(&enabled)
+                .is_ok()
+        );
+        assert!(
+            Config::parse(&format!(
+                "{base}allow_private_upstreams=true\nplayback_auth_url=\"http://127.0.0.1/check\"\n"
+            ))
+            .is_ok()
+        );
     }
 }

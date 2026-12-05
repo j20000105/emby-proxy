@@ -2,6 +2,8 @@ listen = "0.0.0.0:80"
 # Required: replace the empty value with your origin, e.g. https://origin.example.com.
 # This template intentionally fails validation until an origin is supplied.
 default_upstream = ""
+# Optional core playback gate. Empty/absent preserves ordinary proxy behavior.
+# playback_auth_url = "https://origin.example.com/System/Ext/PlaybackAccess"
 log_directory = "/var/log/emby-proxy"
 control_socket = "/run/emby-proxy/control.sock"
 log_retention_days = 30

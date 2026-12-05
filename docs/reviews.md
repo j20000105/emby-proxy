@@ -341,3 +341,32 @@ unit tests, debug build, protocol, follow-only, management, startup and installe
 suites pass locally. Python compilation, Bash syntax and public-file privacy
 scan pass. No fleet deployment or new real-account playback is claimed here;
 those remain separate deployment gates.
+
+## v0.6.0 — optional playback authorization
+
+Date: 2026-12-05. The design was independently reviewed by Claude Code and
+Codex before implementation. Both approved the design after clarifying
+metadata-only Emby authorization headers. The code then received independent
+reviews from both; their final rereviews approved the implementation.
+
+The first code pass identified a repeated-scheme credential conflict and two
+deployment recovery issues: a lost SSH activation acknowledgement and approval
+of a replacement staging instance. The parser now checks both quoted and plain
+comma views, including a scheme on each token parameter. The separately tracked
+deployment binds external verification, approval and recovery to a unique
+operation, source revision, both configuration digests and staging PID; it
+serializes host actions and restores only that operation's transaction.
+
+Additional review changes cover a fixed authorization User-Agent, the empty
+no-store response contract, semantic inspection of the optional setting,
+backend isolation and deadline tests, and real origin/proxy credential-alias
+verification. No additional HLS, audio or item-download interception is claimed.
+
+Validation: 17 Rust unit tests, formatting, Clippy with warnings denied,
+authorization protocol, existing protocol/follow-only, configuration management,
+startup and installer suites passed locally. Codex independently reran unit,
+authorization and startup tests plus the related backend race and deployment
+failure tests. Claude performed a read-only code review and did not rerun tests.
+CI must rebuild and test the committed static artifact before release. New-version
+staging and production playback acceptance remain deployment gates; real tokens,
+accounts and signed media URLs are excluded from this public review record.

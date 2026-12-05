@@ -49,6 +49,8 @@ cp examples/proxy.toml proxy.toml
 `default_upstream` 缺失或为空时，程序在监听端口前以非零状态退出，
 标准错误日志会提示缺失配置；systemd 安装可用 `journalctl -u emby-proxy`
 查看。配置有效后才初始化滚动日志。`--check-config` 执行相同的校验。
+部署工具可使用 `--check-config-json`，只输出配置有效及播放鉴权是否启用的
+布尔值，不启动服务，也不输出 URL 或其他配置内容。
 模板中的回源值故意留空，不可直接用于启动；已填写回源的现有配置仍可使用。
 
 配置支持监听地址、按域名匹配、请求体上限、连接/读取超时和日志目录。
@@ -57,6 +59,42 @@ cp examples/proxy.toml proxy.toml
 监听端口可配置，TLS 在回源连接上校验，本程序入口为 HTTP。
 独立域名回源通过 TOML `[routes]` 配置；忽略 Host 大小写和端口。
 程序不使用环境变量中的 HTTP 代理。
+
+## 可选播放鉴权
+
+在 TOML 顶层设置 `playback_auth_url` 即启用；省略或设为 `""` 时保持普通反代。
+该地址由运维指定，必须可信且能校验本实例所有回源使用的 Emby token。
+生产地址要求 HTTPS，不得包含用户名、密码、query 或 fragment。例如：
+
+```toml
+playback_auth_url = "https://origin.example.com/System/Ext/PlaybackAccess"
+```
+
+只对 `/[emby/]Videos/{id}/stream`、`original` 及其扩展名/兼容路径族检查，
+包括 HEAD、Range、编码等价路径、旧前缀和重定向进入该接口的请求。登录、
+目录、图片、PlaybackInfo、独立的 HLS/音频/Items Download 不进行此校验。
+已有签名媒体链接和直接访问源站不由这项功能控制。
+
+代理向鉴权地址发送空体 POST，以 `X-Emby-Token` 提交实际播放凭据。仅 204
+允许；401/403 拒绝。这三种响应均须为空体并带 `Cache-Control: no-store`；
+缺少该标记、非空正文、其他状态、重定向或故障返回 503。请求使用固定
+`emby-proxy/<version> playback-auth` User-Agent。鉴权服务须复用自己的
+用户身份和白名单政策，不能信任客户端 UserId/DeviceId。代理会核对所有已知
+query、header、Authorization、Cookie 凭据，冲突或缺失在本地返回 403。
+Emby/MediaBrowser Authorization 中仅设备信息、没有 Token 的参数列表可与
+其他凭据载体共存。token 最长 256 个可见 ASCII 字节，不允许内部空白。
+
+每个进程按 token 的 SHA-256 摘要缓存成功结果 **24 小时**，从成功响应时起
+计算，命中不续期；失败不缓存，并发首次校验合并。重启/reload 清空缓存，
+已有传输继续；撤权最多延迟 24 小时，立即撤权需 reload。未过期命中可在
+鉴权服务故障时继续使用，过期后失败关闭。最多保留 10,000 个成功/进行中
+条目，不提前淘汰有效成功；满时拒绝新 token（503）。进程最多 32 个鉴权
+请求、512 个等待者，许可跨 reload 共享，一次检查总限时 5 秒。
+
+本地拒绝包含 `X-Emby-Proxy-Gate`，无 Location/WWW-Authenticate，且禁止缓存。
+日志只记录 gate 状态，不记录 token、摘要、Cookie、查询串或签名地址。
+先用临时实例验证白名单允许、普通用户拒绝和真实 Range/HEAD，再启用生产。
+若要回滚鉴权服务到不支持该端点的版本，先清空代理的 URL 并 reload。
 
 ## 配置管理与重载
 
@@ -140,6 +178,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 python3 tests/protocol.py target/debug/emby-proxy
+python3 tests/playback_auth.py target/debug/emby-proxy
 python3 tests/follow_redirects.py target/debug/emby-proxy
 python3 tests/management.py target/debug/emby-proxy
 python3 tests/startup.py target/debug/emby-proxy

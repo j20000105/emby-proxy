@@ -74,6 +74,7 @@ pub struct Access {
     pub redirects: usize,
     pub bytes: u64,
     pub complete: bool,
+    pub gate: &'static str,
 }
 
 impl Drop for Access {
@@ -81,6 +82,6 @@ impl Drop for Access {
         tracing::info!(request_id=%self.id, method=%self.method, route=self.route,
             status=self.status, redirects=self.redirects, bytes_streamed=self.bytes,
             elapsed_ms=self.started.elapsed().as_millis() as u64,
-            complete=self.complete, "request finished");
+            complete=self.complete, gate=self.gate, "request finished");
     }
 }

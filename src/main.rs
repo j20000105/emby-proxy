@@ -3,6 +3,7 @@ mod config;
 mod control;
 mod logging;
 mod network;
+mod playback_auth;
 
 use anyhow::{Context, Result};
 use axum::{
@@ -27,6 +28,8 @@ struct App {
     config: Config,
     client: Client,
     body_budget: Arc<tokio::sync::Semaphore>,
+    auth_limits: Arc<playback_auth::Limits>,
+    playback_auth: Option<playback_auth::Gate>,
 }
 
 struct Shared {
@@ -54,7 +57,11 @@ impl Shared {
         previous.config.validate_reload(&config)?;
         // Fully construct the replacement before touching the active snapshot.
         // In-flight requests keep their snapshot and the shared body budget.
-        let next = Arc::new(build_app(config, previous.body_budget.clone())?);
+        let next = Arc::new(build_app(
+            config,
+            previous.body_budget.clone(),
+            previous.auth_limits.clone(),
+        )?);
         let routes = next.config.routes.len();
         *self.current.write().expect("configuration lock poisoned") = next;
         tracing::info!(routes, "configuration reloaded");
@@ -146,6 +153,15 @@ fn failure(status: StatusCode, access: &mut Access) -> Response<Body> {
         .unwrap()
 }
 
+fn gate_failure(denial: playback_auth::Denial, access: &mut Access) -> Response<Body> {
+    access.gate = denial.kind;
+    let mut response = failure(denial.status, access);
+    response
+        .headers_mut()
+        .insert("x-emby-proxy-gate", HeaderValue::from_static(denial.kind));
+    response
+}
+
 async fn proxy(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -175,6 +191,7 @@ async fn proxy(
         redirects: 0,
         bytes: 0,
         complete: false,
+        gate: "off",
     };
     if request.method() == Method::CONNECT || request.uri().scheme().is_some() {
         return failure(StatusCode::BAD_REQUEST, &mut access);
@@ -204,6 +221,19 @@ async fn proxy(
     let (parts, body) = request.into_parts();
     let mut method = parts.method;
     let mut headers = parts.headers;
+    if app.playback_auth.is_some() {
+        match playback_auth::protected_path(url.path()) {
+            Ok(true) => {
+                // Detect conflicts even in credentials a Connection header
+                // attempts to remove before the actual outbound request.
+                if let Err(denial) = playback_auth::token(&url, &headers) {
+                    return gate_failure(denial, &mut access);
+                }
+            }
+            Err(denial) => return gate_failure(denial, &mut access),
+            _ => (),
+        }
+    }
     strip_hop_headers(&mut headers);
     for name in [
         "host",
@@ -225,6 +255,15 @@ async fn proxy(
     headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
     if let Some(host) = host.as_ref().and_then(|h| HeaderValue::from_str(h).ok()) {
         headers.insert("x-forwarded-host", host);
+    }
+    // Gate before buffering a request body (including OPTIONS/Upgrade). Every
+    // followed redirect will be checked again with its actual URL and headers.
+    if let Some(gate) = &app.playback_auth {
+        match gate.authorize(&url, &mut headers).await {
+            Ok(Some(outcome)) => access.gate = outcome,
+            Ok(None) => (),
+            Err(denial) => return gate_failure(denial, &mut access),
+        }
     }
     let maximum = app.config.max_request_body_bytes as u64;
     let size = body.size_hint().upper().unwrap_or(maximum);
@@ -248,6 +287,15 @@ async fn proxy(
     };
     let mut visited = HashSet::new();
     loop {
+        if access.redirects > 0
+            && let Some(gate) = &app.playback_auth
+        {
+            match gate.authorize(&url, &mut headers).await {
+                Ok(Some(outcome)) => access.gate = outcome,
+                Ok(None) => (),
+                Err(denial) => return gate_failure(denial, &mut access),
+            }
+        }
         if !network::allowed_url(&url, app.config.allow_private_upstreams) {
             return failure(StatusCode::BAD_GATEWAY, &mut access);
         }
@@ -426,7 +474,11 @@ async fn proxy(
     }
 }
 
-fn build_app(config: Config, body_budget: Arc<tokio::sync::Semaphore>) -> Result<App> {
+fn build_app(
+    config: Config,
+    body_budget: Arc<tokio::sync::Semaphore>,
+    auth_limits: Arc<playback_auth::Limits>,
+) -> Result<App> {
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -439,10 +491,15 @@ fn build_app(config: Config, body_budget: Arc<tokio::sync::Semaphore>) -> Result
         builder = builder.dns_resolver(Arc::new(network::PublicResolver));
     }
     let client = builder.build()?;
+    let playback_auth = config
+        .playback_auth_endpoint()?
+        .map(|url| playback_auth::Gate::new(url, client.clone(), auth_limits.clone()));
     Ok(App {
         config,
         client,
         body_budget,
+        auth_limits,
+        playback_auth,
     })
 }
 
@@ -466,7 +523,7 @@ async fn main() -> Result<()> {
         }
         ["reload"] => return control::reload(&path, args.socket.as_deref()).await,
         ["route", ..] | ["default", ..] => return cli::file_command(&path, &command),
-        [] | ["--check-config"] => {}
+        [] | ["--check-config"] | ["--check-config-json"] => {}
         _ => anyhow::bail!("{}", cli::HELP),
     }
     let path = Some(
@@ -474,6 +531,13 @@ async fn main() -> Result<()> {
             .context("cannot open configuration file; create it and pass --config FILE")?,
     );
     let config = Config::load(path.as_deref())?;
+    if command == ["--check-config-json"] {
+        println!(
+            "{}",
+            serde_json::json!({"valid": true, "playback_auth_enabled": config.playback_auth_endpoint()?.is_some()})
+        );
+        return Ok(());
+    }
     if command == ["--check-config"] {
         println!("configuration valid");
         return Ok(());
@@ -485,7 +549,11 @@ async fn main() -> Result<()> {
         config.max_buffered_request_bytes as usize,
     ));
     let shared = Arc::new(Shared {
-        current: RwLock::new(Arc::new(build_app(config, body_budget)?)),
+        current: RwLock::new(Arc::new(build_app(
+            config,
+            body_budget,
+            playback_auth::Limits::new(),
+        )?)),
         path,
         reload_lock: tokio::sync::Mutex::new(()),
     });

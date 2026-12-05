@@ -39,6 +39,7 @@ jobs:
         run: |
           cargo build --release --locked --target x86_64-unknown-linux-musl
           python3 tests/protocol.py target/x86_64-unknown-linux-musl/release/emby-proxy
+          python3 tests/playback_auth.py target/x86_64-unknown-linux-musl/release/emby-proxy
           python3 tests/follow_redirects.py target/x86_64-unknown-linux-musl/release/emby-proxy
           python3 tests/management.py target/x86_64-unknown-linux-musl/release/emby-proxy
           python3 tests/startup.py target/x86_64-unknown-linux-musl/release/emby-proxy
