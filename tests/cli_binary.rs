@@ -253,3 +253,124 @@ fn binary_daemon_serves_reloads_and_exits_cleanly_on_sigterm() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = upstream_thread.join();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_daemon_serves_https_and_rejects_missing_certificates_before_listening() {
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let (mut conn, _) = upstream.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = conn.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let proto = if request.contains("x-forwarded-proto: https") {
+                    "https"
+                } else {
+                    "http"
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{proto}",
+                    proto.len()
+                );
+                let _ = conn.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TempDir::new();
+    let generated =
+        rcgen::generate_simple_self_signed(vec!["proxy.example.com".to_owned()]).unwrap();
+    let certificate = dir.path().join("fullchain.pem");
+    let private_key = dir.path().join("privkey.pem");
+    fs::write(&certificate, generated.cert.pem()).unwrap();
+    fs::write(&private_key, generated.signing_key.serialize_pem()).unwrap();
+    let config_path = dir.path().join("proxy.toml");
+    let socket_path = dir.path().join("control.sock");
+    let listen = free_local_addr();
+    let tls_listen = free_local_addr();
+    write_proxy_toml(
+        &config_path,
+        listen,
+        &format!("http://{upstream_addr}"),
+        &dir.path().join("logs"),
+        &socket_path,
+    );
+    let mut contents = fs::read_to_string(&config_path).unwrap();
+    contents.push_str(&format!(
+        "tls_listen = \"{tls_listen}\"\ntls_certificate = \"{}\"\ntls_private_key = \"{}\"\n",
+        certificate.display(),
+        private_key.display()
+    ));
+    fs::write(&config_path, contents).unwrap();
+
+    let json = Command::new(BIN)
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "--check-config-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["tls_enabled"], true);
+
+    let child = Command::new(BIN)
+        .args(["--config", config_path.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(Some(child));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(socket_path.exists() && TcpStream::connect(tls_listen).is_ok()) {
+        assert!(Instant::now() < deadline, "HTTPS listener did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let client = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(generated.cert.pem().as_bytes()).unwrap(),
+        )
+        .resolve("proxy.example.com", tls_listen)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let body = client
+        .get("https://proxy.example.com/System/Info")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "https");
+    let mut child = guard.0.take().unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-s", "TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(child.wait().unwrap().success());
+
+    // A missing certificate fails both the check and startup before listening.
+    fs::remove_file(&certificate).unwrap();
+    for arguments in [&["--check-config"][..], &[][..]] {
+        let output = Command::new(BIN)
+            .args(["--config", config_path.to_str().unwrap()])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot open TLS certificate file"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("PRIVATE KEY"));
+        assert!(TcpListener::bind(tls_listen).is_ok() && TcpListener::bind(listen).is_ok());
+    }
+}

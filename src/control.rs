@@ -215,6 +215,7 @@ mod tests {
             current: RwLock::new(Arc::new(app)),
             path: Some(canonical),
             reload_lock: tokio::sync::Mutex::new(()),
+            certificates: None,
         })
     }
 

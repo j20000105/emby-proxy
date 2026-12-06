@@ -370,3 +370,42 @@ failure tests. Claude performed a read-only code review and did not rerun tests.
 CI must rebuild and test the committed static artifact before release. New-version
 staging and production playback acceptance remain deployment gates; real tokens,
 accounts and signed media URLs are excluded from this public review record.
+
+## v0.7.0 — optional HTTPS listener
+
+Date: 2026-12-06. Adds `tls_listen`, `tls_certificate` and `tls_private_key`
+(all or none). The proxy does not run ACME; an external client renews the PEM
+files and `reload` swaps them for new handshakes. HTTP forwarding is unchanged
+apart from `X-Forwarded-Proto` following the accepting listener and a new
+`scheme` access-log field.
+
+Pass 1 — independent Codex code review (verdict: fix first). All five findings
+were confirmed and fixed:
+
+- Handshake concurrency was unbounded. At most 1024 handshakes now run at once;
+  further connections wait in the kernel backlog. The deadline also covers the
+  handoff to the HTTP server.
+- A corrupt intermediate after a valid leaf passed validation because only the
+  leaf was parsed. Every certificate in the chain is now parsed and a corrupt
+  one rejects startup and the whole reload.
+- Opening a FIFO path would block the reload. Paths are checked as regular
+  files before opening.
+- Connection-level accept errors paused the HTTPS entrance for one second; like
+  axum, they now retry at once and only other errors back off.
+- Renewal tests reused an idle connection. They now keep a paused HTTPS
+  response streaming across the certificate swap, and drain responses on both
+  listeners after SIGTERM.
+
+Pass 2 — separate Claude self-review of the final diff: reload validates the
+pair before any state changes; enabling, disabling or moving `tls_listen`
+requires a restart; ConnectInfo reaches the TLS router through `tap_io`;
+WebSocket upgrades use the same hyper upgrade path over TLS; key material never
+reaches errors or logs. No further findings.
+
+Validation: formatting, Clippy with warnings denied, 43 unit and 4 binary tests,
+the protocol, authorization, follow-only, management, startup and new TLS
+suites against a release build, installer suite, ruff and strict pyright pass
+locally. Line coverage is above 98% overall and for the TLS module; the
+uncovered TLS lines are the resource-exhaustion accept backoff. CI rebuilds the
+static artifact and runs the TLS suite against it. Real playback over HTTPS is a
+deployment gate in the private deployment repository.

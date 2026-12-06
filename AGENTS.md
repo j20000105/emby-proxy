@@ -11,6 +11,9 @@ Read README.md before changing or deploying this service.
   Bound redirect chains, strip credentials
   on cross-origin redirects, and never log tokens, cookies, signed URLs or
   raw reqwest errors.
+- The optional HTTPS listener only loads PEM files renewed elsewhere; reload
+  must validate a replacement pair before swapping it, keep established
+  connections, and never log or echo key material.
 - Require an explicitly configured default_upstream; never supply a built-in
   origin. Missing configuration must fail startup with a clear stderr message.
   An unrecognized or missing Host uses the configured origin; a request URL

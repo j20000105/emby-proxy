@@ -56,9 +56,36 @@ cp examples/proxy.toml proxy.toml
 配置支持监听地址、按域名匹配、请求体上限、连接/读取超时和日志目录。
 请求体默认每个最多 16 MiB，并用 `max_buffered_request_bytes` 限制总计
 64 MiB 的并发请求体预留量；超出时返回 503，空请求和视频响应不占此预算。
-监听端口可配置，TLS 在回源连接上校验，本程序入口为 HTTP。
+监听端口可配置，TLS 在回源连接上校验。入口默认 HTTP，可另开 HTTPS 入口，见下节。
 独立域名回源通过 TOML `[routes]` 配置；忽略 Host 大小写和端口。
 程序不使用环境变量中的 HTTP 代理。
+
+## 可选 HTTPS 入口
+
+```toml
+tls_listen = "0.0.0.0:443"
+tls_certificate = "/etc/emby-proxy/tls/fullchain.pem"
+tls_private_key = "/etc/emby-proxy/tls/privkey.pem"
+```
+
+三项必须同时设置或同时省略；省略时只有 HTTP 入口，行为与以前相同。
+HTTP `listen` 继续工作，两个入口的转发逻辑一致，只是发给源站的
+`X-Forwarded-Proto` 分别为 `http` 和 `https`；访问日志增加 `scheme` 字段。
+
+证书文件为 PEM：证书链（叶证书在前）及其私钥（PKCS#8、PKCS#1 RSA 或
+SEC1 EC），路径须为绝对路径。启动和 `--check-config` 都会加载并核对公私钥
+匹配，`--check-config-json` 增加 `tls_enabled`。程序本身不申请证书，由外部
+ACME 客户端续期（例如用 DNS-01 签发泛域名证书）：原子替换两个文件后执行
+`emby-proxy reload` 或 `systemctl reload emby-proxy`。reload 随整份配置重新
+加载并核对证书，之后的新握手使用新证书，已建立的连接（包括正在播放的视频流）
+不受影响；文件缺失、格式错误或公私钥不匹配时整份 reload 被拒绝，继续使用
+旧证书。证书路径可热重载，增删或修改 `tls_listen` 需要重启。
+
+只提供 HTTP/1.1（ALPN `http/1.1`），TLS 1.2/1.3 使用 rustls 的安全默认套件。
+握手在独立任务中完成，限时 10 秒，慢速或无响应的客户端不会阻塞其他连接。
+所有 SNI 使用同一张证书，按需使用泛域名或多域名证书。服务以 systemd
+`DynamicUser` 运行时，让私钥仅对一个固定组可读（如 `root:<组> 0640`），
+并在单元中加 `SupplementaryGroups=<组>`，不要把私钥设为所有人可读。
 
 ## 可选播放鉴权
 
@@ -132,8 +159,8 @@ sudo emby-proxy reload           # 校验成功后才重载；等待服务确认
 查询命令显示磁盘配置；保存文件后尚未 reload 的内容不会影响运行中的路由。
 
 可热重载：默认回源、域名映射、跳转次数、重定向域名策略、连接/读取超时、单请求体大小、
-内网回源策略。超时范围为 1–86400 秒。
-`listen`、`log_directory`、`log_retention_days`、`max_buffered_request_bytes`、
+内网回源策略、HTTPS 证书文件及其内容。超时范围为 1–86400 秒。
+`listen`、`tls_listen`、`log_directory`、`log_retention_days`、`max_buffered_request_bytes`、
 `control_socket` 在启动时建立资源，修改后必须 `systemctl restart emby-proxy`；
 此时 `reload` 会拒绝整份变更。服务启动前也会校验配置。
 

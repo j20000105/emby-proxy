@@ -4,12 +4,13 @@ mod control;
 mod logging;
 mod network;
 mod playback_auth;
+mod tls;
 
 use anyhow::{Context, Result};
 use axum::{
     Router,
     body::{Body, Bytes, HttpBody, to_bytes},
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, Extension, State},
     http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version, header},
 };
 use config::{Config, normalize_host};
@@ -36,6 +37,19 @@ struct Shared {
     current: RwLock<Arc<App>>,
     path: Option<PathBuf>,
     reload_lock: tokio::sync::Mutex<()>,
+    // Present only when the process started with an HTTPS listener.
+    certificates: Option<Arc<tls::Certificates>>,
+}
+
+/// The scheme of the listener that accepted a request.
+#[derive(Clone, Copy)]
+struct Scheme(&'static str);
+
+fn router(shared: Arc<Shared>, scheme: &'static str) -> Router {
+    Router::new()
+        .fallback(proxy)
+        .layer(Extension(Scheme(scheme)))
+        .with_state(shared)
 }
 
 impl Shared {
@@ -55,6 +69,12 @@ impl Shared {
         let config = Config::load(Some(path)).context("configuration validation failed")?;
         let previous = self.snapshot();
         previous.config.validate_reload(&config)?;
+        // Renewed certificate files are validated with the rest of the file;
+        // an unreadable or mismatched pair rejects the whole reload.
+        let key = config
+            .tls_files()
+            .map(|(certificate, private_key)| tls::load_key(certificate, private_key))
+            .transpose()?;
         // Fully construct the replacement before touching the active snapshot.
         // In-flight requests keep their snapshot and the shared body budget.
         let next = Arc::new(build_app(
@@ -63,8 +83,13 @@ impl Shared {
             previous.auth_limits.clone(),
         )?);
         let routes = next.config.routes.len();
+        let tls = key.is_some();
+        if let (Some(certificates), Some(key)) = (&self.certificates, key) {
+            // Only new handshakes use the replacement; live streams continue.
+            certificates.replace(key);
+        }
         *self.current.write().expect("configuration lock poisoned") = next;
-        tracing::info!(routes, "configuration reloaded");
+        tracing::info!(routes, tls, "configuration reloaded");
         Ok(())
     }
 }
@@ -165,6 +190,7 @@ fn gate_failure(denial: playback_auth::Denial, access: &mut Access) -> Response<
 async fn proxy(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(Scheme(scheme)): Extension<Scheme>,
     mut request: Request<Body>,
 ) -> Response<Body> {
     let app = shared.snapshot();
@@ -175,6 +201,7 @@ async fn proxy(
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
     let mut access = Access {
         id: uuid::Uuid::new_v4().to_string(),
+        scheme,
         method: request.method().to_string(),
         route: if websocket {
             "websocket"
@@ -252,7 +279,7 @@ async fn proxy(
         "x-forwarded-for",
         HeaderValue::from_str(&peer.ip().to_string()).unwrap(),
     );
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+    headers.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
     if let Some(host) = host.as_ref().and_then(|h| HeaderValue::from_str(h).ok()) {
         headers.insert("x-forwarded-host", host);
     }
@@ -531,10 +558,21 @@ async fn main() -> Result<()> {
             .context("cannot open configuration file; create it and pass --config FILE")?,
     );
     let config = Config::load(path.as_deref())?;
+    // A configured certificate pair must load before the file counts as valid.
+    let certificates = config
+        .tls_files()
+        .map(|(certificate, private_key)| {
+            tls::load_key(certificate, private_key).map(|key| Arc::new(tls::Certificates::new(key)))
+        })
+        .transpose()?;
     if command == ["--check-config-json"] {
         println!(
             "{}",
-            serde_json::json!({"valid": true, "playback_auth_enabled": config.playback_auth_endpoint()?.is_some()})
+            serde_json::json!({
+                "valid": true,
+                "playback_auth_enabled": config.playback_auth_endpoint()?.is_some(),
+                "tls_enabled": certificates.is_some(),
+            })
         );
         return Ok(());
     }
@@ -544,7 +582,17 @@ async fn main() -> Result<()> {
     }
     let _logs = logging::init(&config.log_directory, config.log_retention_days)?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let tls_listener = match config.tls_listen.zip(certificates.clone()) {
+        Some((address, certificates)) => Some(tls::TlsListener::new(
+            tokio::net::TcpListener::bind(address).await?,
+            tls::server_config(certificates),
+            tls::HANDSHAKE_TIMEOUT,
+            tls::MAX_HANDSHAKES,
+        )?),
+        None => None,
+    };
     let socket = config.control_socket.clone();
+    let tls_listen = config.tls_listen;
     let body_budget = Arc::new(tokio::sync::Semaphore::new(
         config.max_buffered_request_bytes as usize,
     ));
@@ -556,22 +604,63 @@ async fn main() -> Result<()> {
         )?)),
         path,
         reload_lock: tokio::sync::Mutex::new(()),
+        certificates,
     });
     let _control = control::start(&socket, shared.clone()).await?;
-    tracing::info!(listen=%listener.local_addr()?, version=env!("CARGO_PKG_VERSION"), "proxy started");
-    let app = Router::new().fallback(proxy).with_state(shared);
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    tracing::info!(
+        listen=%listener.local_addr()?,
+        tls_listen=?tls_listen,
+        version=env!("CARGO_PKG_VERSION"),
+        "proxy started"
+    );
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    serve(shared, listener, tls_listener, async move {
         tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
         tracing::info!("proxy shutting down");
     })
     .await?;
     Ok(())
+}
+
+/// Serve HTTP and, when configured, HTTPS until `shutdown` completes; both
+/// listeners then drain their connections gracefully.
+async fn serve(
+    shared: Arc<Shared>,
+    listener: tokio::net::TcpListener,
+    tls_listener: Option<tls::TlsListener>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    use axum::serve::ListenerExt;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let wait = move || {
+        let mut stopped = stopped.clone();
+        async move {
+            let _ = stopped.wait_for(|stop| *stop).await;
+        }
+    };
+    let http = axum::serve(
+        listener,
+        router(shared.clone(), "http").into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(wait());
+    let https = async {
+        let Some(tls_listener) = tls_listener else {
+            return Ok(());
+        };
+        // TapIo provides axum's ConnectInfo<SocketAddr> for a custom listener.
+        axum::serve(
+            tls_listener.tap_io(|_| ()),
+            router(shared, "https").into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait())
+        .await
+    };
+    let signal = async move {
+        shutdown.await;
+        let _ = stop.send(true);
+        Ok(())
+    };
+    tokio::try_join!(std::future::IntoFuture::into_future(http), https, signal).map(|_| ())
 }
 
 #[cfg(test)]
@@ -631,8 +720,9 @@ mod tests {
             current: RwLock::new(Arc::new(app)),
             path,
             reload_lock: tokio::sync::Mutex::new(()),
+            certificates: None,
         });
-        let router = Router::new().fallback(proxy).with_state(shared.clone());
+        let router = router(shared.clone(), "http");
         let handle = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -718,6 +808,7 @@ mod tests {
 
         let mut access = Access {
             id: "req-1".into(),
+            scheme: "http",
             method: "GET".into(),
             route: "api",
             started: Instant::now(),
@@ -745,6 +836,7 @@ mod tests {
             current: RwLock::new(Arc::new(app)),
             path: None,
             reload_lock: tokio::sync::Mutex::new(()),
+            certificates: None,
         };
         let err = no_file_shared.reload().await.unwrap_err();
         assert!(format!("{err:#}").contains("service has no configuration file"));
@@ -1511,5 +1603,125 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(redir_pub.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn serve_runs_http_and_https_listeners_and_reloads_certificates() {
+        let upstream = Router::new().fallback(|headers: HeaderMap| async move {
+            headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        });
+        let (upstream_addr, _upstream) = spawn_axum(upstream).await;
+        let first = tls::tests::pair(&["proxy.example.com"]);
+        let second = tls::tests::pair(&["proxy.example.com"]);
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (http_addr, https_addr) = (http.local_addr().unwrap(), https.local_addr().unwrap());
+        let config_path = first.dir.join("proxy.toml");
+        let write = |certificate: &std::path::Path, private_key: &std::path::Path| {
+            std::fs::write(
+                &config_path,
+                format!(
+                    "listen=\"{http_addr}\"\ntls_listen=\"{https_addr}\"\n\
+                     tls_certificate=\"{}\"\ntls_private_key=\"{}\"\n\
+                     default_upstream=\"http://{upstream_addr}\"\nallow_private_upstreams=true\n",
+                    certificate.display(),
+                    private_key.display()
+                ),
+            )
+            .unwrap();
+        };
+        write(&first.certificate, &first.private_key);
+        let config = Config::load(Some(&config_path)).unwrap();
+        let (certificate, private_key) = config.tls_files().unwrap();
+        let certificates = Arc::new(tls::Certificates::new(
+            tls::load_key(certificate, private_key).unwrap(),
+        ));
+        let budget = Arc::new(tokio::sync::Semaphore::new(
+            config.max_buffered_request_bytes as usize,
+        ));
+        let shared = Arc::new(Shared {
+            current: RwLock::new(Arc::new(
+                build_app(config, budget, playback_auth::Limits::new()).unwrap(),
+            )),
+            path: Some(config_path.clone()),
+            reload_lock: tokio::sync::Mutex::new(()),
+            certificates: Some(certificates.clone()),
+        });
+        let tls_listener = tls::TlsListener::new(
+            https,
+            tls::server_config(certificates),
+            Duration::from_secs(5),
+            tls::MAX_HANDSHAKES,
+        )
+        .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(
+            shared.clone(),
+            http,
+            Some(tls_listener),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+
+        let fetch =
+            |client: Client, url: String| async move { client.get(url).send().await?.text().await };
+        let secure_url = "https://proxy.example.com/x".to_owned();
+        let first_client = tls::tests::https_client(&first, "proxy.example.com", https_addr);
+        let second_client = tls::tests::https_client(&second, "proxy.example.com", https_addr);
+        assert_eq!(
+            fetch(http_client(), format!("http://{http_addr}/x"))
+                .await
+                .unwrap(),
+            "http"
+        );
+        assert_eq!(
+            fetch(first_client.clone(), secure_url.clone())
+                .await
+                .unwrap(),
+            "https"
+        );
+
+        // A mismatched pair rejects the whole reload and keeps serving the old one.
+        write(&second.certificate, &first.private_key);
+        let err = format!("{:#}", shared.reload().await.unwrap_err());
+        assert!(err.contains("does not match"), "{err}");
+        assert!(
+            fetch(second_client.clone(), secure_url.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fetch(first_client.clone(), secure_url.clone())
+                .await
+                .unwrap(),
+            "https"
+        );
+
+        // Renewed files, even at new paths, reach new handshakes after reload.
+        write(&second.certificate, &second.private_key);
+        shared.reload().await.unwrap();
+        assert_eq!(
+            fetch(second_client, secure_url.clone()).await.unwrap(),
+            "https"
+        );
+        // The pooled connection survives; only new handshakes see the change.
+        assert_eq!(
+            fetch(first_client, secure_url.clone()).await.unwrap(),
+            "https"
+        );
+        let fresh = tls::tests::https_client(&first, "proxy.example.com", https_addr);
+        assert!(fetch(fresh, secure_url).await.is_err());
+
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+
+        // Without TLS, serve runs the HTTP listener alone and stops on request.
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        serve(shared, http, None, async {}).await.unwrap();
     }
 }

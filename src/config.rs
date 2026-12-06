@@ -12,6 +12,10 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
+    // Optional HTTPS listener; all three fields are set together or omitted.
+    pub tls_listen: Option<SocketAddr>,
+    pub tls_certificate: Option<PathBuf>,
+    pub tls_private_key: Option<PathBuf>,
     pub default_upstream: String,
     pub playback_auth_url: String,
     pub routes: HashMap<String, String>,
@@ -33,6 +37,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen: "0.0.0.0:80".parse().unwrap(),
+            tls_listen: None,
+            tls_certificate: None,
+            tls_private_key: None,
             // An unset upstream is invalid; parse() requires an explicit origin.
             default_upstream: String::new(),
             playback_auth_url: String::new(),
@@ -168,6 +175,24 @@ impl Config {
                     .contains(&0),
             "control_socket must be an absolute Unix socket filename shorter than 108 bytes"
         );
+        match (
+            config.tls_listen,
+            &config.tls_certificate,
+            &config.tls_private_key,
+        ) {
+            (None, None, None) => (),
+            (Some(tls_listen), Some(certificate), Some(private_key)) => {
+                anyhow::ensure!(
+                    tls_listen != config.listen,
+                    "tls_listen must differ from listen"
+                );
+                anyhow::ensure!(
+                    certificate.is_absolute() && private_key.is_absolute(),
+                    "tls_certificate and tls_private_key must be absolute paths"
+                );
+            }
+            _ => bail!("tls_listen, tls_certificate and tls_private_key must be set together"),
+        }
         anyhow::ensure!(
             !config.log_directory.is_empty() && !config.log_directory.contains('\0'),
             "invalid log_directory"
@@ -212,9 +237,18 @@ impl Config {
         Ok(Some(url))
     }
 
+    /// Certificate and private key paths when the HTTPS listener is configured.
+    pub fn tls_files(&self) -> Option<(&Path, &Path)> {
+        Some((
+            self.tls_certificate.as_deref()?,
+            self.tls_private_key.as_deref()?,
+        ))
+    }
+
     pub fn validate_reload(&self, next: &Self) -> Result<()> {
         for (same, name) in [
             (self.listen == next.listen, "listen"),
+            (self.tls_listen == next.tls_listen, "tls_listen"),
             (self.log_directory == next.log_directory, "log_directory"),
             (
                 self.log_retention_days == next.log_retention_days,
@@ -610,5 +644,67 @@ mod playback_auth_tests {
             assert!(follow_cfg.passthrough_redirect(&target), "{raw}");
             assert!(!passthrough_cfg.passthrough_redirect(&target), "{raw}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[test]
+    fn tls_settings_are_all_or_nothing_absolute_and_restart_only() {
+        let base = "default_upstream=\"https://origin.example.com\"\n";
+        let plain = Config::parse(base).unwrap();
+        assert!(plain.tls_listen.is_none() && plain.tls_files().is_none());
+
+        let tls = "tls_listen=\"0.0.0.0:443\"\ntls_certificate=\"/etc/tls/fullchain.pem\"\ntls_private_key=\"/etc/tls/privkey.pem\"\n";
+        let enabled = Config::parse(&format!("{base}{tls}")).unwrap();
+        assert_eq!(enabled.tls_listen, Some("0.0.0.0:443".parse().unwrap()));
+        assert_eq!(
+            enabled.tls_files(),
+            Some((
+                Path::new("/etc/tls/fullchain.pem"),
+                Path::new("/etc/tls/privkey.pem")
+            ))
+        );
+
+        for (contents, message) in [
+            ("tls_listen=\"0.0.0.0:443\"\n", "must be set together"),
+            (
+                "tls_certificate=\"/a.pem\"\ntls_private_key=\"/b.pem\"\n",
+                "must be set together",
+            ),
+            (
+                "tls_listen=\"0.0.0.0:80\"\ntls_certificate=\"/a.pem\"\ntls_private_key=\"/b.pem\"\n",
+                "must differ from listen",
+            ),
+            (
+                "tls_listen=\"0.0.0.0:443\"\ntls_certificate=\"a.pem\"\ntls_private_key=\"/b.pem\"\n",
+                "must be absolute paths",
+            ),
+            (
+                "tls_listen=\"0.0.0.0:443\"\ntls_certificate=\"/a.pem\"\ntls_private_key=\"b.pem\"\n",
+                "must be absolute paths",
+            ),
+        ] {
+            let err = Config::parse(&format!("{base}{contents}")).unwrap_err();
+            assert!(err.to_string().contains(message), "{contents}: {err}");
+        }
+
+        // Enabling, disabling or moving the HTTPS listener requires a restart;
+        // renewed certificate files (even at new paths) reload in place.
+        for (from, to) in [(&plain, &enabled), (&enabled, &plain)] {
+            let err = from.validate_reload(to).unwrap_err().to_string();
+            assert!(
+                err.contains("tls_listen requires a service restart"),
+                "{err}"
+            );
+        }
+        let mut moved = enabled.clone();
+        moved.tls_listen = Some("0.0.0.0:8443".parse().unwrap());
+        assert!(enabled.validate_reload(&moved).is_err());
+        let mut renewed = enabled.clone();
+        renewed.tls_certificate = Some("/etc/tls/next.pem".into());
+        enabled.validate_reload(&renewed).unwrap();
     }
 }

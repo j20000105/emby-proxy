@@ -67,6 +67,7 @@ pub fn init(directory: &str, days: u16) -> Result<WorkerGuard> {
 
 pub struct Access {
     pub id: String,
+    pub scheme: &'static str,
     pub method: String,
     pub route: &'static str,
     pub started: Instant,
@@ -79,7 +80,7 @@ pub struct Access {
 
 impl Drop for Access {
     fn drop(&mut self) {
-        tracing::info!(request_id=%self.id, method=%self.method, route=self.route,
+        tracing::info!(request_id=%self.id, scheme=self.scheme, method=%self.method, route=self.route,
             status=self.status, redirects=self.redirects, bytes_streamed=self.bytes,
             elapsed_ms=self.started.elapsed().as_millis() as u64,
             complete=self.complete, gate=self.gate, "request finished");
@@ -142,6 +143,7 @@ mod tests {
 
         let access = Access {
             id: "req-1".into(),
+            scheme: "https",
             method: "GET".into(),
             route: "playback",
             started: Instant::now(),
