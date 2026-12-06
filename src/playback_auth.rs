@@ -287,4 +287,152 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn rejects_excessive_percent_encoding_layers() {
+        let mut encoded = "/Videos/id/stream".to_owned();
+        for _ in 0..10 {
+            encoded =
+                percent_encoding::utf8_percent_encode(&encoded, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string();
+        }
+        assert_eq!(protected_path(&encoded), Err(Denial::conflict()));
+    }
+
+    #[tokio::test]
+    async fn gate_enforces_response_contract_caches_success_and_fails_closed() {
+        let app = axum::Router::new().route(
+            "/check",
+            axum::routing::post(|headers: HeaderMap| async move {
+                let ua = headers
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert_eq!(
+                    ua,
+                    concat!("emby-proxy/", env!("CARGO_PKG_VERSION"), " playback-auth")
+                );
+                let submitted = headers
+                    .get("x-emby-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                match submitted {
+                    "allow-token" => (
+                        StatusCode::NO_CONTENT,
+                        [("cache-control", "private, no-store")],
+                        "",
+                    ),
+                    "unauth-token" => (
+                        StatusCode::UNAUTHORIZED,
+                        [("cache-control", "no-store")],
+                        "",
+                    ),
+                    "forbid-token" => (StatusCode::FORBIDDEN, [("cache-control", "no-store")], ""),
+                    "server-err" => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [("cache-control", "no-store")],
+                        "",
+                    ),
+                    "missing-nostore" => (
+                        StatusCode::NO_CONTENT,
+                        [("cache-control", "private, max-age=60")],
+                        "",
+                    ),
+                    _ => (StatusCode::OK, [("cache-control", "no-store")], "hello"),
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let gate = Gate::new(
+            Url::parse(&format!("http://{addr}/check")).unwrap(),
+            client.clone(),
+            Limits::new(),
+        );
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            gate.authorize(
+                &Url::parse("https://origin.example.com/System/Info/Public").unwrap(),
+                &mut headers
+            )
+            .await,
+            Ok(None)
+        );
+
+        let protected = Url::parse("https://origin.example.com/Videos/1/stream").unwrap();
+        assert_eq!(
+            gate.authorize(&protected, &mut headers).await,
+            Err(Denial::missing())
+        );
+
+        let mut conflicting = HeaderMap::new();
+        conflicting.insert("x-emby-token", HeaderValue::from_static("two"));
+        assert_eq!(
+            gate.authorize(
+                &Url::parse("https://origin.example.com/Videos/1/stream?api_key=one").unwrap(),
+                &mut conflicting
+            )
+            .await,
+            Err(Denial::conflict())
+        );
+
+        let allow_url =
+            Url::parse("https://origin.example.com/Videos/1/stream?api_key=allow-token").unwrap();
+        let mut allow_headers = HeaderMap::new();
+        assert_eq!(
+            gate.authorize(&allow_url, &mut allow_headers).await,
+            Ok(Some("allow"))
+        );
+        assert_eq!(allow_headers.get("x-emby-token").unwrap(), "allow-token");
+        assert_eq!(
+            gate.authorize(&allow_url, &mut allow_headers).await,
+            Ok(Some("hit"))
+        );
+
+        for (tok, expected) in [
+            (
+                "unauth-token",
+                Denial {
+                    status: StatusCode::UNAUTHORIZED,
+                    kind: "deny",
+                },
+            ),
+            ("forbid-token", Denial::missing()),
+            ("server-err", Denial::unavailable()),
+            ("missing-nostore", Denial::unavailable()),
+            ("body-present", Denial::unavailable()),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert("x-emby-token", HeaderValue::from_static(tok));
+            assert_eq!(
+                gate.authorize(&protected, &mut h).await,
+                Err(expected),
+                "{tok}"
+            );
+        }
+
+        server.abort();
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let dead_gate = Gate::new(
+            Url::parse(&format!("http://{closed_addr}/check")).unwrap(),
+            client,
+            Limits::new(),
+        );
+        let mut dead_headers = HeaderMap::new();
+        dead_headers.insert("x-emby-token", HeaderValue::from_static("fresh-token"));
+        assert_eq!(
+            dead_gate.authorize(&protected, &mut dead_headers).await,
+            Err(Denial::unavailable())
+        );
+    }
 }

@@ -170,3 +170,90 @@ pub fn token(url: &Url, headers: &HeaderMap) -> Result<Option<String>, Denial> {
     }
     Ok(current)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn handles_empty_values_escapes_invalid_bytes_and_cookie_variants() {
+        let empty_query =
+            Url::parse("https://origin.example.com/Videos/id/stream?api_key=%20%20&other=1")
+                .unwrap();
+        let mut blank_headers = HeaderMap::new();
+        blank_headers.insert("x-emby-token", HeaderValue::from_static("   "));
+        blank_headers.insert("authorization", HeaderValue::from_static("   "));
+        assert_eq!(token(&empty_query, &blank_headers), Ok(None));
+
+        let base = Url::parse("https://origin.example.com/Videos/id/stream").unwrap();
+
+        let mut escaped_meta = HeaderMap::new();
+        escaped_meta.insert(
+            "authorization",
+            HeaderValue::from_static("Emby Client=\"TV \\\"Pro\\\"\", Token=\"white\""),
+        );
+        assert_eq!(
+            token(&base, &escaped_meta).unwrap().as_deref(),
+            Some("white")
+        );
+
+        for bad_auth in [
+            "Emby Client=\"TV\\",
+            "Emby Token=\"wh\\\\ite\"",
+            "Emby Token=\"wh\\\"ite\"",
+            "Emby Token=\"white\"extra",
+            "Emby Token=wh\\ite",
+            "Emby Token=wh\"\"ite",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", HeaderValue::from_str(bad_auth).unwrap());
+            assert_eq!(
+                token(&base, &headers),
+                Err(Denial::conflict()),
+                "{bad_auth}"
+            );
+        }
+
+        let long_token = "a".repeat(257);
+        for bad_query in [
+            "https://origin.example.com/Videos/id/stream?api_key=bad%20space".to_owned(),
+            format!("https://origin.example.com/Videos/id/stream?api_key={long_token}"),
+        ] {
+            let bad_url = Url::parse(&bad_query).unwrap();
+            assert_eq!(token(&bad_url, &HeaderMap::new()), Err(Denial::conflict()));
+        }
+
+        for header_name in ["x-emby-token", "authorization", "cookie"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header_name, HeaderValue::from_bytes(b"\xff").unwrap());
+            assert_eq!(
+                token(&base, &headers),
+                Err(Denial::conflict()),
+                "{header_name}"
+            );
+        }
+
+        let mut cookie_ok = HeaderMap::new();
+        cookie_ok.insert(
+            header::COOKIE,
+            HeaderValue::from_static("flagonly; theme=dark; token=\"white\""),
+        );
+        assert_eq!(token(&base, &cookie_ok).unwrap().as_deref(), Some("white"));
+
+        for bad_cookie in [
+            "token=\"white",
+            "token=\"",
+            "token=\"bad space\"",
+            "token=white; authorization=ordinary",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, HeaderValue::from_str(bad_cookie).unwrap());
+            assert_eq!(
+                token(&base, &headers),
+                Err(Denial::conflict()),
+                "{bad_cookie}"
+            );
+        }
+    }
+}

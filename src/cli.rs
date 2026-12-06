@@ -190,3 +190,125 @@ fn replace_string(item: &mut toml_edit::Item, text: &str) {
     }
     *item = toml_edit::Item::Value(value);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_default_and_custom_config_paths() {
+        assert_eq!(
+            config_path(None),
+            PathBuf::from("/etc/emby-proxy/proxy.toml")
+        );
+        assert_eq!(
+            config_path(Some(Path::new("/tmp/a.toml"))),
+            PathBuf::from("/tmp/a.toml")
+        );
+    }
+
+    #[test]
+    fn manages_default_and_routes_preserving_comments_permissions_and_rejecting_symlinks() {
+        let dir = std::env::temp_dir().join(format!("emby-proxy-cli-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("proxy.toml");
+        fs::write(&cfg, "default_upstream = \"https://origin.example.com\"\n").unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o640)).unwrap();
+
+        file_command(&cfg, &["default"]).unwrap();
+        file_command(&cfg, &["default", "https://alt.example.com"]).unwrap();
+        assert_eq!(
+            Config::load(Some(&cfg)).unwrap().default_upstream,
+            "https://alt.example.com"
+        );
+        assert_eq!(fs::metadata(&cfg).unwrap().mode() & 0o777, 0o640);
+
+        assert!(file_command(&cfg, &["route", "delete", "missing.example"]).is_err());
+        assert!(
+            file_command(
+                &cfg,
+                &[
+                    "route",
+                    "update",
+                    "missing.example",
+                    "https://one.example.com"
+                ]
+            )
+            .is_err()
+        );
+
+        file_command(
+            &cfg,
+            &["route", "add", "EXAMPLE.COM", "https://one.example.com"],
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(Some(&cfg))
+                .unwrap()
+                .routes
+                .get("example.com")
+                .map(String::as_str),
+            Some("https://one.example.com")
+        );
+
+        let with_comment = fs::read_to_string(&cfg).unwrap().replace(
+            "\"https://one.example.com\"",
+            "\"https://one.example.com\" # keep comment",
+        );
+        fs::write(&cfg, with_comment).unwrap();
+
+        file_command(
+            &cfg,
+            &["route", "update", "example.com", "https://two.example.com"],
+        )
+        .unwrap();
+        let updated_text = fs::read_to_string(&cfg).unwrap();
+        assert!(updated_text.contains("# keep comment"), "{updated_text}");
+        assert_eq!(
+            Config::load(Some(&cfg))
+                .unwrap()
+                .routes
+                .get("example.com")
+                .map(String::as_str),
+            Some("https://two.example.com")
+        );
+
+        assert!(
+            file_command(
+                &cfg,
+                &["route", "add", "example.com", "https://three.example.com"]
+            )
+            .is_err()
+        );
+
+        file_command(&cfg, &["route", "get", "example.com"]).unwrap();
+        assert!(file_command(&cfg, &["route", "get", "missing.example"]).is_err());
+        assert!(file_command(&cfg, &["route", "get", "bad..host"]).is_err());
+        assert!(
+            file_command(
+                &cfg,
+                &["route", "add", "bad..host", "https://three.example.com"]
+            )
+            .is_err()
+        );
+        assert!(file_command(&cfg, &["route", "delete", "bad..host"]).is_err());
+
+        file_command(&cfg, &["route", "list"]).unwrap();
+
+        assert!(file_command(&cfg, &["route", "delete", "missing.example"]).is_err());
+        file_command(&cfg, &["route", "delete", "example.com"]).unwrap();
+        assert!(file_command(&cfg, &["route", "delete", "example.com"]).is_err());
+
+        let unknown_err = file_command(&cfg, &["unknown"]).unwrap_err().to_string();
+        assert!(unknown_err.contains(HELP), "{unknown_err}");
+
+        let sym_path = dir.join("symlink.toml");
+        std::os::unix::fs::symlink(&cfg, &sym_path).unwrap();
+        let sym_err = file_command(&sym_path, &["default", "https://origin.example.com"])
+            .unwrap_err()
+            .to_string();
+        assert!(sym_err.contains("not a symlink"), "{sym_err}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -85,3 +85,96 @@ impl Drop for Access {
             complete=self.complete, gate=self.gate, "request finished");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_removes_only_expired_dated_log_files() {
+        let dir =
+            std::env::temp_dir().join(format!("emby-proxy-log-prune-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let expired = dir.join("emby-proxy.log.2020-01-01");
+        let today = dir.join(format!(
+            "emby-proxy.log.{}",
+            Utc::now().date_naive().format("%Y-%m-%d")
+        ));
+        let unrelated = dir.join("notes.txt");
+        let invalid_date = dir.join("emby-proxy.log.not-a-date");
+        let subdir = dir.join("emby-proxy.log.2020-01-02");
+
+        std::fs::write(&expired, b"expired").unwrap();
+        std::fs::write(&today, b"today").unwrap();
+        std::fs::write(&unrelated, b"notes").unwrap();
+        std::fs::write(&invalid_date, b"invalid").unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        prune(&dir, 30).unwrap();
+
+        assert!(!expired.exists());
+        assert!(today.exists());
+        assert!(unrelated.exists());
+        assert!(invalid_date.exists());
+        assert!(subdir.is_dir());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(prune(&dir, 30).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn init_prunes_immediately_runs_periodic_cleanup_and_logs_access_drop() {
+        let dir =
+            std::env::temp_dir().join(format!("emby-proxy-log-init-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let blocking_file = dir.join("not-a-directory");
+        std::fs::write(&blocking_file, b"file").unwrap();
+        assert!(init(blocking_file.to_str().unwrap(), 30).is_err());
+        std::fs::remove_file(&blocking_file).unwrap();
+
+        let startup_expired = dir.join("emby-proxy.log.2020-01-01");
+        std::fs::write(&startup_expired, b"old").unwrap();
+
+        let _guard = init(dir.to_str().unwrap(), 30).unwrap();
+        assert!(!startup_expired.exists());
+
+        let access = Access {
+            id: "req-1".into(),
+            method: "GET".into(),
+            route: "playback",
+            started: Instant::now(),
+            status: 200,
+            redirects: 1,
+            bytes: 4096,
+            complete: true,
+            gate: "allow",
+        };
+        drop(access);
+
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(2));
+            tokio::task::yield_now().await;
+        }
+
+        let periodic_expired = dir.join("emby-proxy.log.2019-06-15");
+        std::fs::write(&periodic_expired, b"old").unwrap();
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        for _ in 0..100 {
+            if !periodic_expired.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            tokio::task::yield_now().await;
+        }
+        assert!(!periodic_expired.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(5));
+            tokio::task::yield_now().await;
+        }
+    }
+}

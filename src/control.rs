@@ -160,3 +160,327 @@ pub async fn reload(path: &Path, socket: Option<&Path>) -> Result<()> {
     println!("Configuration validated and reloaded successfully.");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::RwLock;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let raw = std::env::temp_dir().join(format!("ep-ctl-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&raw).unwrap();
+            Self(fs::canonicalize(raw).unwrap())
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_config(
+        config_path: &Path,
+        socket_path: &Path,
+        log_dir: &Path,
+        port: u16,
+        origin: &str,
+    ) {
+        let toml = format!(
+            "listen = \"127.0.0.1:{port}\"\n\
+             default_upstream = \"{origin}\"\n\
+             log_directory = \"{}\"\n\
+             control_socket = \"{}\"\n",
+            log_dir.display(),
+            socket_path.display(),
+        );
+        fs::write(config_path, toml).unwrap();
+    }
+
+    fn make_shared(config_path: &Path) -> Arc<Shared> {
+        let canonical = fs::canonicalize(config_path).unwrap();
+        let config = Config::load(Some(&canonical)).unwrap();
+        let budget = Arc::new(tokio::sync::Semaphore::new(
+            config.max_buffered_request_bytes as usize,
+        ));
+        let app = crate::build_app(config, budget, crate::playback_auth::Limits::new()).unwrap();
+        Arc::new(Shared {
+            current: RwLock::new(Arc::new(app)),
+            path: Some(canonical),
+            reload_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    async fn send_raw(socket_path: &Path, payload: &[u8]) -> Reply {
+        let mut stream = UnixStream::connect(socket_path).await.unwrap();
+        stream.write_all(payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.unwrap();
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn start_rejects_invalid_paths_and_regular_file() {
+        let dir = TempDir::new();
+        let config_path = dir.path().join("proxy.toml");
+        let socket_path = dir.path().join("control.sock");
+        let log_dir = dir.path().join("logs");
+        write_config(
+            &config_path,
+            &socket_path,
+            &log_dir,
+            18080,
+            "https://origin.example.com",
+        );
+        let shared = make_shared(&config_path);
+
+        let err = start(Path::new("/"), shared.clone()).await.err().unwrap();
+        assert!(format!("{err:#}").contains("control socket has no parent"));
+
+        let err = start(Path::new("/tmp/.."), shared.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("invalid socket filename"));
+
+        fs::write(&socket_path, b"not a socket").unwrap();
+        let err = start(&socket_path, shared).await.err().unwrap();
+        assert!(format!("{err:#}").contains("control socket path is not a socket"));
+    }
+
+    #[tokio::test]
+    async fn start_replaces_stale_socket_checks_conflicts_and_cleans_up_on_drop() {
+        let dir = TempDir::new();
+        let config_path = dir.path().join("proxy.toml");
+        let socket_path = dir.path().join("control.sock");
+        let log_dir = dir.path().join("logs");
+        write_config(
+            &config_path,
+            &socket_path,
+            &log_dir,
+            18080,
+            "https://origin.example.com",
+        );
+        let shared = make_shared(&config_path);
+
+        // Create and immediately drop a std UnixListener without unlinking so a stale socket remains.
+        let stale = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        drop(stale);
+        assert!(
+            fs::symlink_metadata(&socket_path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+
+        let ctl = start(&socket_path, shared.clone()).await.unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&socket_path).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        // Duplicate start on same path hits lock contention.
+        let dup_err = start(&socket_path, shared.clone()).await.err().unwrap();
+        assert!(format!("{dup_err:#}").contains("another proxy owns the control socket lock"));
+
+        // Live socket at another path where .lock is not held hits active connect check.
+        let live_socket_path = dir.path().join("live.sock");
+        let _live_listener = UnixListener::bind(&live_socket_path).unwrap();
+        let live_err = start(&live_socket_path, shared).await.err().unwrap();
+        assert!(format!("{live_err:#}").contains("another proxy owns the control socket"));
+
+        drop(ctl);
+        assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn reload_updates_snapshot_and_validates_client_side_errors() {
+        let dir = TempDir::new();
+        let config_path = dir.path().join("proxy.toml");
+        let socket_path = dir.path().join("control.sock");
+        let log_dir = dir.path().join("logs");
+        write_config(
+            &config_path,
+            &socket_path,
+            &log_dir,
+            18080,
+            "https://origin.example.com",
+        );
+        let shared = make_shared(&config_path);
+        let _ctl = start(&socket_path, shared.clone()).await.unwrap();
+
+        write_config(
+            &config_path,
+            &socket_path,
+            &log_dir,
+            18080,
+            "https://next-a.example.com",
+        );
+        reload(&config_path, None).await.unwrap();
+        assert_eq!(
+            shared.snapshot().config.default_upstream,
+            "https://next-a.example.com"
+        );
+
+        write_config(
+            &config_path,
+            &socket_path,
+            &log_dir,
+            18080,
+            "https://next-b.example.com",
+        );
+        reload(&config_path, Some(&socket_path)).await.unwrap();
+        assert_eq!(
+            shared.snapshot().config.default_upstream,
+            "https://next-b.example.com"
+        );
+
+        let bad_config = dir.path().join("bad.toml");
+        fs::write(&bad_config, "default_upstream = [\n").unwrap();
+        let err = reload(&bad_config, Some(&socket_path)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("configuration validation failed; reload not sent"));
+
+        let missing_sock = dir.path().join("missing.sock");
+        let err = reload(&config_path, Some(&missing_sock)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("cannot connect to the running proxy control socket"));
+
+        // Oversized reply (> 8192 bytes) and empty-error failure reply from custom mock sockets.
+        let big_sock = dir.path().join("big.sock");
+        let big_listener = UnixListener::bind(&big_sock).unwrap();
+        tokio::spawn(async move {
+            let (mut conn, _) = big_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            conn.read_to_end(&mut req).await.unwrap();
+            conn.write_all(&vec![b'x'; 8193]).await.unwrap();
+        });
+        let err = reload(&config_path, Some(&big_sock)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("control reply is too large"));
+
+        let null_err_sock = dir.path().join("null-err.sock");
+        let null_listener = UnixListener::bind(&null_err_sock).unwrap();
+        tokio::spawn(async move {
+            let (mut conn, _) = null_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            conn.read_to_end(&mut req).await.unwrap();
+            conn.write_all(br#"{"ok":false,"error":null}"#)
+                .await
+                .unwrap();
+        });
+        let err = reload(&config_path, Some(&null_err_sock))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("reload failed"));
+    }
+
+    #[tokio::test]
+    async fn daemon_rejects_bad_requests_and_restart_required_changes() {
+        let dir = TempDir::new();
+        let config_path = dir.path().join("proxy.toml");
+        let socket_path = dir.path().join("control.sock");
+        let log_dir = dir.path().join("logs");
+        write_config(
+            &config_path,
+            &socket_path,
+            &log_dir,
+            18080,
+            "https://origin.example.com",
+        );
+        let shared = make_shared(&config_path);
+        let _ctl = start(&socket_path, shared.clone()).await.unwrap();
+
+        let oversized = send_raw(&socket_path, &vec![b'a'; 4097]).await;
+        assert!(!oversized.ok);
+        assert!(
+            oversized
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("control request is too large")
+        );
+
+        let unknown = send_raw(
+            &socket_path,
+            br#"{"command":"other","config_path":"/tmp/proxy.toml"}"#,
+        )
+        .await;
+        assert!(!unknown.ok);
+        assert!(
+            unknown
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unknown command")
+        );
+
+        let mismatch = send_raw(
+            &socket_path,
+            br#"{"command":"reload","config_path":"/tmp/other.toml"}"#,
+        )
+        .await;
+        assert!(!mismatch.ok);
+        assert!(
+            mismatch
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not match")
+        );
+
+        // Changing `listen` passes client-side Config::load, then fails daemon validate_reload.
+        write_config(
+            &config_path,
+            &socket_path,
+            &log_dir,
+            18081,
+            "https://origin.example.com",
+        );
+        let err = reload(&config_path, Some(&socket_path)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("requires a service restart"));
+        assert_eq!(
+            shared.snapshot().config.listen,
+            "127.0.0.1:18080".parse().unwrap()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_times_out_stalled_control_connection() {
+        let dir = TempDir::new();
+        let config_path = dir.path().join("proxy.toml");
+        let socket_path = dir.path().join("control.sock");
+        let log_dir = dir.path().join("logs");
+        write_config(
+            &config_path,
+            &socket_path,
+            &log_dir,
+            18080,
+            "https://origin.example.com",
+        );
+        let shared = make_shared(&config_path);
+        let _ctl = start(&socket_path, shared).await.unwrap();
+
+        let mut stream = UnixStream::connect(&socket_path).await.unwrap();
+        stream.write_all(b"{").await.unwrap();
+        // Do not shut down write half; advance paused clock past 10s daemon timeout.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.unwrap();
+        let reply: Reply = serde_json::from_slice(&out).unwrap();
+        assert!(!reply.ok);
+        assert!(
+            reply
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("control request timed out")
+        );
+    }
+}

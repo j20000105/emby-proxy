@@ -514,5 +514,101 @@ mod playback_auth_tests {
             ))
             .is_ok()
         );
+        let syntax_err = Config::parse(&format!("{base}playback_auth_url=\"://bad\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            syntax_err.contains("invalid playback_auth_url"),
+            "{syntax_err}"
+        );
+    }
+
+    #[test]
+    fn reads_regular_files_within_size_limit_and_validates_reload_boundaries() {
+        let dir = std::env::temp_dir().join(format!("emby-proxy-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dir_err = Config::load(Some(&dir)).unwrap_err().to_string();
+        assert!(
+            dir_err.contains("configuration must be a regular file"),
+            "{dir_err}"
+        );
+
+        let valid_path = dir.join("proxy.toml");
+        std::fs::write(
+            &valid_path,
+            "default_upstream = \"https://origin.example.com\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load(Some(&valid_path)).unwrap();
+        assert_eq!(loaded.default_upstream, "https://origin.example.com");
+
+        let large_path = dir.join("oversized.toml");
+        let oversized = "#".repeat(1024 * 1024 + 10);
+        std::fs::write(&large_path, &oversized).unwrap();
+        let large_err = Config::read(&large_path).unwrap_err().to_string();
+        assert!(
+            large_err.contains("configuration exceeds 1 MiB"),
+            "{large_err}"
+        );
+        assert!(
+            Config::parse(&oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("configuration exceeds 1 MiB")
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for host in [
+            "[not-an-ipv6]:443",
+            "[::gggg]",
+            "[1:2:3]:443",
+            "[v1.fe80::1]",
+            "bad-.example",
+            "bad_host.example",
+        ] {
+            assert!(normalize_host(host).is_none(), "{host}");
+        }
+        assert!(origin("://bad").is_err());
+
+        let mut listen_changed = loaded.clone();
+        listen_changed.listen = "127.0.0.1:8080".parse().unwrap();
+        let mut log_dir_changed = loaded.clone();
+        log_dir_changed.log_directory = "other-logs".into();
+        let mut retention_changed = loaded.clone();
+        retention_changed.log_retention_days = 15;
+        let mut budget_changed = loaded.clone();
+        budget_changed.max_buffered_request_bytes = 32 * 1024 * 1024;
+        let mut socket_changed = loaded.clone();
+        socket_changed.control_socket = "/tmp/other-emby-proxy.sock".into();
+
+        for (candidate, field) in [
+            (&listen_changed, "listen"),
+            (&log_dir_changed, "log_directory"),
+            (&retention_changed, "log_retention_days"),
+            (&budget_changed, "max_buffered_request_bytes"),
+            (&socket_changed, "control_socket"),
+        ] {
+            let err = loaded.validate_reload(candidate).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("{field} requires a service restart")),
+                "{err}"
+            );
+        }
+
+        let follow_cfg = Config::parse(
+            "default_upstream='https://origin.example.com'\nredirect_follow_domains=['example.com']",
+        )
+        .unwrap();
+        let passthrough_cfg = Config::parse(
+            "default_upstream='https://origin.example.com'\nredirect_passthrough_domains=['example.com']",
+        )
+        .unwrap();
+        for raw in ["unix:/tmp/sock", "data:text/plain,hello"] {
+            let target = Url::parse(raw).unwrap();
+            assert!(follow_cfg.passthrough_redirect(&target), "{raw}");
+            assert!(!passthrough_cfg.passthrough_redirect(&target), "{raw}");
+        }
     }
 }
