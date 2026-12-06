@@ -176,6 +176,8 @@ socket 路径和日志目录；本地开发需配置可写路径。`reload --soc
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+ruff check tests/
+pyright
 cargo build --locked
 python3 tests/protocol.py target/debug/emby-proxy
 python3 tests/playback_auth.py target/debug/emby-proxy

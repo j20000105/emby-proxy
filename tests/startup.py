@@ -1,29 +1,43 @@
 #!/usr/bin/env python3
 """Missing configuration fails before creating runtime resources or listening."""
-import pathlib
+from __future__ import annotations
+
 import json
 import socket
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
 
-def main():
-    binary = pathlib.Path(sys.argv[1]).resolve()
+@dataclass(frozen=True)
+class JsonCheckCase:
+    overlay: str
+    playback_auth_enabled: bool
+
+
+def main() -> None:
+    binary = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="emby-startup-") as temporary:
-        directory = pathlib.Path(temporary)
+        directory = Path(temporary)
         config = directory / "proxy.toml"
         control = directory / "control.sock"
         logs = directory / "logs"
         with socket.socket() as reserve:
             reserve.bind(("127.0.0.1", 0))
-            port = reserve.getsockname()[1]
-        settings = (f'listen="127.0.0.1:{port}"\nlog_directory="{logs}"\n'
-                    f'control_socket="{control}"\n')
+            port: int = reserve.getsockname()[1]
+        settings = f'listen="127.0.0.1:{port}"\nlog_directory="{logs}"\ncontrol_socket="{control}"\n'
 
-        def rejected(arguments, message):
-            result = subprocess.run([str(binary), *arguments], cwd=directory,
-                                    capture_output=True, text=True, timeout=5)
+        def rejected(arguments: Sequence[str], message: str) -> None:
+            result = subprocess.run(
+                [str(binary), *arguments],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
             assert result.returncode != 0, result.stdout
             assert message in result.stderr, result.stderr
             assert "private-marker" not in result.stderr, "configuration contents leaked"
@@ -34,36 +48,61 @@ def main():
         for command in ([], ["--check-config"]):
             rejected(["--config", str(config), *command], "configuration file")
             # Do not touch an operator's configuration if this machine has one.
-            if not pathlib.Path("/etc/emby-proxy/proxy.toml").exists():
+            if not Path("/etc/emby-proxy/proxy.toml").exists():
                 rejected(command, "configuration file")
 
-        for contents in ["", "# configure before starting", settings,
-                         settings + 'default_upstream=""\n',
-                         settings + 'default_upstream="   "\n',
-                         settings + '[routes]\n"proxy.example.com"="https://origin.example.com"\n',
-                         pathlib.Path(__file__).resolve().parents[1].joinpath("examples/proxy.toml").read_text()]:
+        for contents in [
+            "",
+            "# configure before starting",
+            settings,
+            settings + 'default_upstream=""\n',
+            settings + 'default_upstream="   "\n',
+            settings + '[routes]\n"proxy.example.com"="https://origin.example.com"\n',
+            Path(__file__).resolve().parents[1].joinpath("examples/proxy.toml").read_text(),
+        ]:
             config.write_text(contents)
             for command in ([], ["--check-config"]):
-                rejected(["--config", str(config), *command], "missing required configuration: default_upstream")
+                rejected(
+                    ["--config", str(config), *command],
+                    "missing required configuration: default_upstream",
+                )
 
         config.write_text(settings + 'default_upstream="https://example.com/?token=private-marker"\ninvalid=[\n')
         rejected(["--config", str(config)], "invalid configuration")
         config.write_text(settings + 'default_upstream="https://origin.example.com"\n')
-        checked = subprocess.run([str(binary), "--config", str(config), "--check-config"],
-                                 capture_output=True, text=True, timeout=5)
+        checked = subprocess.run(
+            [str(binary), "--config", str(config), "--check-config"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
         assert checked.returncode == 0, checked.stderr
         assert not logs.exists() and not control.exists()
-        for overlay, enabled in [('', False), ('playback_auth_url="" # off\n', False),
-                                 ("playback_auth_url = '   '\n", False),
-                                 ('playback_auth_url="https://auth.example.com/check"\n', True)]:
-            config.write_text(settings + 'default_upstream="https://origin.example.com"\n' + overlay)
-            checked = subprocess.run([str(binary), '--config', str(config), '--check-config-json'],
-                                     capture_output=True, text=True, timeout=5, check=True)
-            assert json.loads(checked.stdout) == {'valid': True, 'playback_auth_enabled': enabled}
+        json_cases = [
+            JsonCheckCase("", False),
+            JsonCheckCase('playback_auth_url="" # off\n', False),
+            JsonCheckCase("playback_auth_url = '   '\n", False),
+            JsonCheckCase('playback_auth_url="https://auth.example.com/check"\n', True),
+        ]
+        for case in json_cases:
+            config.write_text(settings + 'default_upstream="https://origin.example.com"\n' + case.overlay)
+            checked = subprocess.run(
+                [str(binary), "--config", str(config), "--check-config-json"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            assert json.loads(checked.stdout) == {
+                "valid": True,
+                "playback_auth_enabled": case.playback_auth_enabled,
+            }
             assert not logs.exists() and not control.exists()
-        for command in ("--help", "--version"):
-            assert subprocess.run([str(binary), command], capture_output=True, timeout=5).returncode == 0
-    print("PASS: required configuration/upstream, startup diagnostics, no runtime side effects, redacted parse errors")
+        for flag in ("--help", "--version"):
+            assert subprocess.run([str(binary), flag], capture_output=True, timeout=5).returncode == 0
+    print(
+        "PASS: required configuration/upstream, startup diagnostics, no runtime side effects, redacted parse errors"
+    )
 
 
 if __name__ == "__main__":

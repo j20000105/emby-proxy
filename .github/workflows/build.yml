@@ -27,12 +27,16 @@ jobs:
           rustup show
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends musl-tools
+          sudo apt-get install -y --no-install-recommends musl-tools python3-venv
       - name: Format, lint and unit tests
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+          python3 -m venv "$RUNNER_TEMP/py-lint"
+          "$RUNNER_TEMP/py-lint/bin/pip" install --quiet ruff pyright
+          "$RUNNER_TEMP/py-lint/bin/ruff" check tests/
+          "$RUNNER_TEMP/py-lint/bin/pyright"
           bash -n install.sh tests/installer.sh scripts/package.sh
           bash tests/installer.sh
       - name: Build static binary and exercise proxy protocol
