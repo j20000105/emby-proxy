@@ -409,3 +409,25 @@ locally. Line coverage is above 98% overall and for the TLS module; the
 uncovered TLS lines are the resource-exhaustion accept backoff. CI rebuilds the
 static artifact and runs the TLS suite against it. Real playback over HTTPS is a
 deployment gate in the private deployment repository.
+
+## v0.7.1 — aws-lc-rs TLS provider and dependency updates
+
+Date: 2026-12-08. Migrates `rustls` (updated to 0.23.48), `tokio-rustls`,
+`reqwest` (`rustls-tls-webpki-roots-no-provider`), and `rcgen` from the
+deprecated `ring` provider to `aws-lc-rs` (with `prefer-post-quantum`, `std`,
+and `tls12`), installs the default `CryptoProvider` idempotently before any
+client or listener construction, updates `toml`, `sha2`, `hyper`, `serde_json`,
+and `rcgen` dependencies, adds `getresuid`/`getresgid` preload shims in
+`tests/installer.sh` for Bash 5.3+, and upgrades CI runners to `ubuntu-26.04`.
+
+Independent read-only Codex review of the crypto provider migration and CI
+change returned `ship` with zero findings: every `reqwest::Client` construction
+path installs the default provider first, `ring` is absent from active build
+trees (including `x86_64-unknown-linux-musl`), and the non-FIPS static build
+prerequisites are satisfied on `ubuntu-26.04`.
+
+Validation: formatting, Clippy with warnings denied, 43 unit and 4 binary tests,
+all six Python protocol/TLS suites, and `tests/installer.sh` (verified on both
+Bash 5.2 and Ubuntu 26.04 / Bash 5.3) passed locally. CI builds the static
+`x86_64-unknown-linux-musl` release binary, verifies no dynamic interpreter, and
+runs all suites against it.
