@@ -117,7 +117,7 @@ def main() -> None:
     user_agent = "emby-proxy-verification/1.0"
     headers = {"X-Emby-Token": fixture.token, "User-Agent": user_agent, "Range": "bytes=0-65535"}
     # Establish that the ordinary session is valid and can play on its origin.
-    origin_probe = fetch(options.origin.rstrip("/") + path, headers)
+    origin_probe = fetch(options.origin.rstrip("/") + path, headers, retries=2)
     if origin_probe.status not in REDIRECTS and origin_probe.status != 206:
         raise RuntimeError("ordinary origin fixture is not playable")
     carriers: list[CredentialCarrier] = [
@@ -161,7 +161,7 @@ def main() -> None:
             request_headers = {**ordinary_carrier.headers, "User-Agent": user_agent, "Range": "bytes=0-65535"}
             origin_url = options.origin.rstrip("/") + path + ordinary_carrier.query_suffix
             proxy_url = options.proxy.rstrip("/") + path + ordinary_carrier.query_suffix
-            origin_resp = fetch(origin_url, request_headers, method)
+            origin_resp = fetch(origin_url, request_headers, method, retries=2)
             proxy_resp = fetch(proxy_url, request_headers, method)
             if (
                 proxy_resp.status != 403

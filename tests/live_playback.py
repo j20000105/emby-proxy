@@ -11,6 +11,7 @@ import hashlib
 import http.client
 import json
 import sys
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -120,10 +121,11 @@ def follow(
     headers: Mapping[str, str],
     should_passthrough: Callable[[str], bool],
     method: str = "GET",
+    retries: int = 0,
 ) -> FollowResult:
     passthrough_status: int | None = None
     for _ in range(11):
-        response = fetch(url, headers, method)
+        response = fetch(url, headers, method, retries=retries)
         if response.status not in REDIRECTS:
             return FollowResult(response=response, passthrough_status=passthrough_status)
         url = urllib.parse.urljoin(url, response.headers["location"])
@@ -135,7 +137,13 @@ def follow(
     raise RuntimeError("playback redirect limit exceeded")
 
 
-def fetch(url: str, headers: Mapping[str, str], method: str = "GET", limit: int = 65536) -> HttpResponse:
+def fetch(
+    url: str,
+    headers: Mapping[str, str],
+    method: str = "GET",
+    limit: int = 65536,
+    retries: int = 0,
+) -> HttpResponse:
     target = urllib.parse.urlsplit(url)
     if (
         target.scheme not in ("http", "https")
@@ -144,27 +152,36 @@ def fetch(url: str, headers: Mapping[str, str], method: str = "GET", limit: int 
         or target.password is not None
     ):
         raise RuntimeError("invalid playback URL")
-    conn: http.client.HTTPConnection
-    if target.scheme == "https":
-        conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=90)
-    else:
-        conn = http.client.HTTPConnection(target.hostname, target.port, timeout=90)
-    conn.request(
-        method,
-        urllib.parse.urlunsplit(("", "", target.path or "/", target.query, "")),
-        headers=dict(headers),
-    )
-    response = conn.getresponse()
-    body = response.read(limit + 1) if method != "HEAD" else b""
-    result = HttpResponse(
-        status=response.status,
-        headers={k.lower(): v for k, v in response.getheaders()},
-        body=body,
-    )
-    conn.close()
-    if len(body) > limit:
-        raise RuntimeError("upstream ignored bounded byte range")
-    return result
+    for attempt in range(retries + 1):
+        conn: http.client.HTTPConnection
+        if target.scheme == "https":
+            conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=90)
+        else:
+            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=90)
+        try:
+            conn.request(
+                method,
+                urllib.parse.urlunsplit(("", "", target.path or "/", target.query, "")),
+                headers=dict(headers),
+            )
+            response = conn.getresponse()
+            body = response.read(limit + 1) if method != "HEAD" else b""
+            result = HttpResponse(
+                status=response.status,
+                headers={k.lower(): v for k, v in response.getheaders()},
+                body=body,
+            )
+        except (ConnectionResetError, http.client.RemoteDisconnected):
+            conn.close()
+            if attempt >= retries:
+                raise
+            time.sleep(0.2 * (attempt + 1))
+            continue
+        conn.close()
+        if len(body) > limit:
+            raise RuntimeError("upstream ignored bounded byte range")
+        return result
+    raise RuntimeError("unreachable")
 
 
 def parse_args() -> CliOptions:
@@ -231,12 +248,12 @@ def main() -> None:
     ]
     for check in range_checks:
         headers = {**authenticated, "Range": check.byte_range}
-        origin_response = fetch(options.origin + path, headers)
+        origin_response = fetch(options.origin + path, headers, retries=2)
         if origin_response.status not in REDIRECTS:
             raise RuntimeError(f"origin did not redirect for {check.label}: HTTP {origin_response.status}")
         target = urllib.parse.urljoin(options.origin + path, origin_response.headers["location"])
         safe_headers = {"Range": check.byte_range, "User-Agent": authenticated["User-Agent"]}
-        direct_follow = follow(target, safe_headers, should_passthrough)
+        direct_follow = follow(target, safe_headers, should_passthrough, retries=2)
         direct_response = direct_follow.response
         expected_redirect = origin_response.status if should_passthrough(target) else direct_follow.passthrough_status
         actual_response = fetch(options.proxy.rstrip("/") + path, headers)
