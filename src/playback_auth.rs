@@ -349,6 +349,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        crate::tls::ensure_crypto_provider();
         let client = Client::builder().no_proxy().build().unwrap();
         let gate = Gate::new(
             Url::parse(&format!("http://{addr}/check")).unwrap(),

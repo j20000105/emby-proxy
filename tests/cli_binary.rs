@@ -328,6 +328,7 @@ async fn binary_daemon_serves_https_and_rejects_missing_certificates_before_list
         assert!(Instant::now() < deadline, "HTTPS listener did not start");
         thread::sleep(Duration::from_millis(20));
     }
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = reqwest::Client::builder()
         .tls_built_in_root_certs(false)
         .add_root_certificate(

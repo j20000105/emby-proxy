@@ -276,20 +276,27 @@ expect_fail '--upstream 缺少值' bash "$INSTALLER_SOURCE" install --upstream
 expect_fail '--listen 缺少值' bash "$INSTALLER_SOURCE" install --listen
 expect_fail '未知参数：--unknown' bash "$INSTALLER_SOURCE" install --unknown
 
-# EUID and full main execution checks using tiny getuid/geteuid preload shims.
+# EUID and full main execution checks using tiny uid/gid preload shims
+# (getresuid/getresgid cover Bash 5.3+, which stopped calling getuid/geteuid).
 cat > "$TEST_DIRECTORY/stubs/nonroot.c" <<'C'
+#define _GNU_SOURCE
 #include <unistd.h>
 uid_t getuid(void) { return 1000; }
 uid_t geteuid(void) { return 1000; }
 gid_t getgid(void) { return 1000; }
 gid_t getegid(void) { return 1000; }
+int getresuid(uid_t *r, uid_t *e, uid_t *s) { if (r) *r = 1000; if (e) *e = 1000; if (s) *s = 1000; return 0; }
+int getresgid(gid_t *r, gid_t *e, gid_t *s) { if (r) *r = 1000; if (e) *e = 1000; if (s) *s = 1000; return 0; }
 C
 cat > "$TEST_DIRECTORY/stubs/fakeroot.c" <<'C'
+#define _GNU_SOURCE
 #include <unistd.h>
 uid_t getuid(void) { return 0; }
 uid_t geteuid(void) { return 0; }
 gid_t getgid(void) { return 0; }
 gid_t getegid(void) { return 0; }
+int getresuid(uid_t *r, uid_t *e, uid_t *s) { if (r) *r = 0; if (e) *e = 0; if (s) *s = 0; return 0; }
+int getresgid(gid_t *r, gid_t *e, gid_t *s) { if (r) *r = 0; if (e) *e = 0; if (s) *s = 0; return 0; }
 C
 gcc -O2 -shared -fPIC "$TEST_DIRECTORY/stubs/nonroot.c" -o "$TEST_DIRECTORY/stubs/nonroot.so"
 gcc -O2 -shared -fPIC "$TEST_DIRECTORY/stubs/fakeroot.c" -o "$TEST_DIRECTORY/stubs/fakeroot.so"

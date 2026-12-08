@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use rustls::{
     ServerConfig,
-    crypto::{CryptoProvider, ring},
+    crypto::{CryptoProvider, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::{ClientHello, ParsedCertificate, ResolvesServerCert},
     sign::CertifiedKey,
@@ -28,8 +28,12 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Handshakes in progress at once; further connections wait in the backlog.
 pub const MAX_HANDSHAKES: usize = 1024;
 
+pub fn ensure_crypto_provider() {
+    let _ = aws_lc_rs::default_provider().install_default();
+}
+
 fn provider() -> CryptoProvider {
-    ring::default_provider()
+    aws_lc_rs::default_provider()
 }
 
 fn read_pem(path: &Path, kind: &str) -> Result<Vec<u8>> {
@@ -101,7 +105,7 @@ impl ResolvesServerCert for Certificates {
 pub fn server_config(certificates: Arc<Certificates>) -> Arc<ServerConfig> {
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
+        .expect("aws-lc-rs supports the default TLS versions")
         .with_no_client_auth()
         .with_cert_resolver(certificates);
     // The HTTP server speaks HTTP/1.1 only (including Emby WebSocket upgrades).
@@ -242,6 +246,7 @@ pub mod tests {
     }
 
     pub fn https_client(pair: &Pair, name: &str, addr: SocketAddr) -> reqwest::Client {
+        ensure_crypto_provider();
         reqwest::Client::builder()
             .tls_built_in_root_certs(false)
             .add_root_certificate(reqwest::Certificate::from_pem(pair.ca_pem.as_bytes()).unwrap())
@@ -280,7 +285,7 @@ pub mod tests {
         std::fs::write(&invalid, "no pem here").unwrap();
         assert!(message(&invalid, &good.private_key).contains("has no certificate"));
         assert!(message(&good.certificate, &invalid).contains("invalid TLS private key PEM"));
-        // A structurally valid PKCS#8 envelope that ring cannot load.
+        // A structurally valid PKCS#8 envelope that aws-lc-rs cannot load.
         std::fs::write(
             &invalid,
             "-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n",

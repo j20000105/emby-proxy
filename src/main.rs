@@ -506,6 +506,7 @@ fn build_app(
     body_budget: Arc<tokio::sync::Semaphore>,
     auth_limits: Arc<playback_auth::Limits>,
 ) -> Result<App> {
+    tls::ensure_crypto_provider();
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -689,6 +690,7 @@ mod tests {
     }
 
     fn http_client() -> Client {
+        tls::ensure_crypto_provider();
         Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
