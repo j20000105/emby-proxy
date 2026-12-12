@@ -326,7 +326,8 @@ async fn proxy(
         if !network::allowed_url(&url, app.config.allow_private_upstreams) {
             return failure(StatusCode::BAD_GATEWAY, &mut access);
         }
-        if !visited.insert(url.as_str().to_owned()) {
+        // A POST can legitimately redirect to a GET of the same URL.
+        if !visited.insert((method.clone(), url.as_str().to_owned())) {
             return failure(StatusCode::BAD_GATEWAY, &mut access);
         }
         let mut outbound = app
@@ -1311,7 +1312,14 @@ mod tests {
                             headers.contains_key(header::CONTENT_TYPE)
                         )
                     },
-                ),
+                )
+                .post(|| async {
+                    Response::builder()
+                        .status(StatusCode::SEE_OTHER)
+                        .header(header::LOCATION, "/landed")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
             )
             .route(
                 "/cross-307",
@@ -1419,7 +1427,8 @@ mod tests {
             assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{bad}");
         }
 
-        for rewrite in ["/post-303", "/post-302"] {
+        // POST /landed redirects back to the same URL as a bodyless GET.
+        for rewrite in ["/post-303", "/post-302", "/landed"] {
             let r = client
                 .post(format!("http://{follow_proxy}{rewrite}"))
                 .header(header::CONTENT_TYPE, "text/plain")
