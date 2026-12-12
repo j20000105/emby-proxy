@@ -16,14 +16,15 @@ pub fn prune(directory: &Path, days: u16) -> Result<()> {
             continue;
         }
         let name = entry.file_name();
-        let Some(date) = name
+        let Some(suffix) = name
             .to_str()
             .and_then(|s| s.strip_prefix("emby-proxy.log."))
         else {
             continue;
         };
-        if let Ok(date) = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        if let Ok(date) = NaiveDate::parse_from_str(suffix, "%Y-%m-%d")
             && date < earliest
+            && date.to_string() == suffix
         {
             std::fs::remove_file(entry.path())?;
         }
@@ -34,10 +35,11 @@ pub fn prune(directory: &Path, days: u16) -> Result<()> {
 pub fn init(directory: &str, days: u16) -> Result<WorkerGuard> {
     std::fs::create_dir_all(directory)?;
     prune(Path::new(directory), days)?;
+    // Use only calendar-based retention. The appender's count limit evicts a
+    // file even when reopening today's log, and matches unrelated prefix files.
     let appender = tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix(PREFIX)
-        .max_log_files(usize::from(days))
         .build(directory)?;
     let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .lossy(false)
@@ -50,7 +52,12 @@ pub fn init(directory: &str, days: u16) -> Result<WorkerGuard> {
         .init();
     let directory = PathBuf::from(directory);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        // Align hourly sweeps with UTC midnight rather than the startup minute.
+        let next_hour = 3600 - Utc::now().timestamp().rem_euclid(3600) as u64;
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(next_hour),
+            Duration::from_secs(3600),
+        );
         loop {
             interval.tick().await;
             let directory = directory.clone();
@@ -104,12 +111,14 @@ mod tests {
         ));
         let unrelated = dir.join("notes.txt");
         let invalid_date = dir.join("emby-proxy.log.not-a-date");
+        let noncanonical = dir.join("emby-proxy.log.2020-1-1");
         let subdir = dir.join("emby-proxy.log.2020-01-02");
 
         std::fs::write(&expired, b"expired").unwrap();
         std::fs::write(&today, b"today").unwrap();
         std::fs::write(&unrelated, b"notes").unwrap();
         std::fs::write(&invalid_date, b"invalid").unwrap();
+        std::fs::write(&noncanonical, b"not a rotated log").unwrap();
         std::fs::create_dir_all(&subdir).unwrap();
 
         prune(&dir, 30).unwrap();
@@ -118,6 +127,7 @@ mod tests {
         assert!(today.exists());
         assert!(unrelated.exists());
         assert!(invalid_date.exists());
+        assert!(noncanonical.exists());
         assert!(subdir.is_dir());
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -138,8 +148,23 @@ mod tests {
         let startup_expired = dir.join("emby-proxy.log.2020-01-01");
         std::fs::write(&startup_expired, b"old").unwrap();
 
-        let _guard = init(dir.to_str().unwrap(), 30).unwrap();
+        // A restart should append to today's log, even with the shortest retention.
+        let today = Utc::now().date_naive();
+        let current = dir.join(format!("emby-proxy.log.{today}"));
+        let backup = dir.join("emby-proxy.log.backup");
+        std::fs::write(&current, b"before restart\n").unwrap();
+        std::fs::write(&backup, b"operator backup").unwrap();
+
+        let _guard = init(dir.to_str().unwrap(), 1).unwrap();
         assert!(!startup_expired.exists());
+        if Utc::now().date_naive() == today {
+            assert!(
+                std::fs::read(&current)
+                    .unwrap()
+                    .starts_with(b"before restart\n")
+            );
+        }
+        assert_eq!(std::fs::read(&backup).unwrap(), b"operator backup");
 
         let access = Access {
             id: "req-1".into(),
