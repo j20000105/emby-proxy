@@ -42,6 +42,7 @@ class AliasAcceptance:
 class AccessCliOptions:
     proxy: str
     origin: str
+    user_agent: str
     follow_domains: list[str]
     allowed_fixture: Path
 
@@ -84,6 +85,7 @@ def parse_args() -> AccessCliOptions:
     parser = argparse.ArgumentParser()
     parser.add_argument("--proxy", required=True)
     parser.add_argument("--origin", required=True)
+    parser.add_argument("--user-agent", default="emby-proxy-verification/1.0")
     parser.add_argument("--follow-domains", nargs="*", required=True)
     parser.add_argument(
         "--allowed-fixture",
@@ -95,6 +97,7 @@ def parse_args() -> AccessCliOptions:
     return AccessCliOptions(
         proxy=cast(str, ns.proxy),
         origin=cast(str, ns.origin),
+        user_agent=cast(str, ns.user_agent),
         follow_domains=[domain.lower().removesuffix(".") for domain in raw_domains],
         allowed_fixture=Path(cast(str, ns.allowed_fixture)),
     )
@@ -114,7 +117,7 @@ def main() -> None:
         }
     )
     path = f"/Videos/{item}/stream?{query}"
-    user_agent = "emby-proxy-verification/1.0"
+    user_agent = options.user_agent
     headers = {"X-Emby-Token": fixture.token, "User-Agent": user_agent, "Range": "bytes=0-65535"}
     # Establish that the ordinary session is valid and can play on its origin.
     origin_probe = fetch(options.origin.rstrip("/") + path, headers, retries=2)

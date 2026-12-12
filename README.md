@@ -222,6 +222,10 @@ python3 tests/live_playback.py --proxy http://127.0.0.1:18080 \
   --follow-domains example.com < /private/playback-fixture.json
 ```
 
+若源站限制客户端，两个真实播放校验器 `live_playback.py` 和
+`live_playback_access.py` 都可用 `--user-agent` 指定获准的测试 UA。
+直连、代理和跟随重定向均使用同一值，默认仍为 `emby-proxy-verification/1.0`。
+
 该工具同时核对客户端收到的重定向策略，以及直连和代理路径的起播、拖动、
 末尾各 64 KiB 内容和 HEAD。名单外的重定向以无认证头的请求读取 CDN；
 名单内的重定向必须已由代理跟随。`--follow-domains` 可接多个域名，

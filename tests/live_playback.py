@@ -106,6 +106,7 @@ class CheckSummary:
 class CliOptions:
     proxy: str
     origin: str
+    user_agent: str
     passthrough_domains: list[str]
     follow_domains: list[str] | None
     credential_carrier: CredentialCarrierKind
@@ -188,6 +189,7 @@ def parse_args() -> CliOptions:
     parser = argparse.ArgumentParser()
     parser.add_argument("--proxy", required=True)
     parser.add_argument("--origin", required=True)
+    parser.add_argument("--user-agent", default="emby-proxy-verification/1.0")
     parser.add_argument("--passthrough-domain", action="append", default=[])
     parser.add_argument("--follow-domains", nargs="*", default=None)
     parser.add_argument(
@@ -207,6 +209,7 @@ def parse_args() -> CliOptions:
     return CliOptions(
         proxy=cast(str, ns.proxy),
         origin=cast(str, ns.origin),
+        user_agent=cast(str, ns.user_agent),
         passthrough_domains=passthrough_domains,
         follow_domains=follow_domains,
         credential_carrier=cast(CredentialCarrierKind, ns.credential_carrier),
@@ -230,7 +233,7 @@ def main() -> None:
     path = fixture.stream_path()
     authenticated: dict[str, str] = {
         "X-Emby-Token": fixture.token,
-        "User-Agent": "emby-proxy-verification/1.0",
+        "User-Agent": options.user_agent,
     }
     if options.credential_carrier == "query":
         authenticated.pop("X-Emby-Token")

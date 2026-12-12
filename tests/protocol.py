@@ -461,14 +461,18 @@ allow_private_upstreams = true
                     "media_source_id": "fixture-source",
                 }
             )
+            start = len(RECEIVED)
             checked = subprocess.run(
-                [*verification, "--passthrough-domain", "localhost"],
+                [*verification, "--passthrough-domain", "localhost", "--user-agent", "ExamplePlayer/verify"],
                 input=fixture,
                 capture_output=True,
                 text=True,
                 timeout=20,
             )
             assert checked.returncode == 0, checked.stderr
+            assert len(RECEIVED) > start
+            for record in RECEIVED[start:]:
+                assert {k.lower(): v for k, v in record.headers.items()}["user-agent"] == "ExamplePlayer/verify"
             checks = [parse_json_object(line) for line in checked.stdout.splitlines()]
             assert len(checks) == 4 and all(check["client_redirect"] for check in checks[:3])
             assert checks[3]["status"] == 302 and checks[3]["bytes"] == 0
