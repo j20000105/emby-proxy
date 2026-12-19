@@ -431,3 +431,62 @@ all six Python protocol/TLS suites, and `tests/installer.sh` (verified on both
 Bash 5.2 and Ubuntu 26.04 / Bash 5.3) passed locally. CI builds the static
 `x86_64-unknown-linux-musl` release binary, verifies no dynamic interpreter, and
 runs all suites against it.
+
+## v0.7.2 — same-day log retention, method-aware redirect loops and dependency updates
+
+Date: 2026-12-19. Preserves current-day log files across restarts by removing
+`tracing_appender`'s count-based `max_log_files` limit so UTC calendar pruning is
+the sole deletion owner, restricts log pruning to canonical 10-character
+`YYYY-MM-DD` suffixes, aligns periodic cleanup with UTC hour boundaries, tracks
+redirect loops by `(method, url)` so `POST` redirected via `303`/`302`/`301` to
+the same URL succeeds as a bodyless `GET` without weakening loop or hop guards,
+adds live-playback verifier transient origin reset retries and `--user-agent`,
+and applies seven locked dependency patch updates (`rustls` 0.23.49, `serde`
+1.0.230, `hyper-util` 0.1.22, `chrono` 0.4.46, `tokio` 1.54.2, `tracing` 0.1.45 /
+`tracing-appender` 0.2.6 / `tracing-attributes` 0.1.32 / `tracing-subscriber`
+0.3.24, and `toml_edit` 0.25.22).
+
+Pass 1 — independent read-only Codex code review (verdict: `fix first`, 2 medium,
+3 low, 1 nit). Addressed all actionable findings:
+
+- Require `suffix.len() == 10` alongside canonical round-trip date formatting so
+  signed negative years (e.g., `-2020-01-01`) cannot be matched by `%Y-%m-%d`.
+- Share a single `Utc::now()` snapshot with subsecond precision across startup
+  cleanup and UTC-hour-aligned interval calculation, and create the interval
+  before `tokio::spawn` to eliminate midnight straddle and test scheduling races.
+- Strip representation headers (`content-type`, `content-encoding`,
+  `content-language`, `content-location`, `content-range`, `content-md5`,
+  `content-digest`) on `POST` -> `GET` redirect rewrites while preserving
+  `range` and `if-range`.
+- Bump crate version to `0.7.2` in `Cargo.toml` and `Cargo.lock`; defer the
+  pre-existing `README.md` `max_redirects` wording nit as out of scope.
+
+Pass 2 — second independent read-only Codex code review after Pass 1 fixes
+(verdict: `fix first`, 1 medium, 2 scoped low, 2 scoped nit, plus 3 pre-existing
+`v0.7.1` low observations). Addressed all scoped findings:
+
+- Restored `prune_at()` ahead of `appender.build()` while capturing `Utc::now()`
+  and `tokio::time::Instant::now()` together immediately beforehand, so an
+  inode- or quota-exhausted log directory can self-heal on restart without
+  introducing startup timer drift or midnight races.
+- Also strip `repr-digest`, `digest`, and `expect` on bodyless `POST` -> `GET`
+  redirect rewrites, and assert all 10 stripped headers plus preserved `Range` and
+  `If-Range` in unit tests.
+- Added exact 30-day retention boundary assertions (day 30 kept, day 31 removed)
+  alongside `days = 1`, negative-year, post-restart append, and hit-counted
+  `POST 307` / `HEAD 303` / `POST 303 -> GET 302` loop regressions.
+- Confirmed `ring` remains absent across `--target all` and `x86_64-unknown-linux-musl`
+  dependency trees and all locked crate checksums match. Pre-existing `v0.7.1`
+  observations (`url` single-quote query encoding, `live_playback.py` `assert`
+  under `python3 -O`, and trailing-slash `--origin` normalization) remain noted
+  for separate follow-up.
+
+Validation: formatting, Clippy with warnings denied, 43 unit and 4 CLI binary
+tests (unit-test line coverage above 96% overall and above 97% in `logging.rs`),
+all six Python protocol/TLS suites, `shellcheck`, and `tests/installer.sh` pass
+locally on the final merged lockfile. CI rebuilds the static
+`x86_64-unknown-linux-musl` release artifact, verifies no dynamic interpreter,
+and runs all suites against it. Staging real-playback and playback-auth
+acceptance against the published static artifact remains a pending deployment
+gate in the private deployment repository prior to production cutover; redacted
+results will be appended after verification.
