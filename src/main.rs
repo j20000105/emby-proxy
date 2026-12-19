@@ -1465,6 +1465,109 @@ mod tests {
         assert_eq!(info["has_token"], false);
         assert_eq!(info["has_cookie"], false);
         assert_eq!(info["range"], "bytes=0-99");
+
+        // Verify method-aware loop detection with a generous hop limit so loop
+        // exits are distinguishable from max_redirects exhaustion.
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let loop_router = Router::new()
+            .route(
+                "/post-307-loop",
+                post({
+                    let hits = hits.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Response::builder()
+                                .status(StatusCode::TEMPORARY_REDIRECT)
+                                .header(header::LOCATION, "/post-307-loop")
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/head-303-loop",
+                any({
+                    let hits = hits.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Response::builder()
+                                .status(StatusCode::SEE_OTHER)
+                                .header(header::LOCATION, "/head-303-loop")
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/post-303-get-loop",
+                post({
+                    let hits = hits.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Response::builder()
+                                .status(StatusCode::SEE_OTHER)
+                                .header(header::LOCATION, "/post-303-get-loop")
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                    }
+                })
+                .get({
+                    let hits = hits.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(header::LOCATION, "/post-303-get-loop")
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                    }
+                }),
+            );
+        let (loop_up, _lh) = spawn_axum(loop_router).await;
+        let mut loop_cfg = test_config(format!("http://{loop_up}"));
+        loop_cfg.max_redirects = 5;
+        let (loop_proxy, _, _lp) = spawn_proxy(loop_cfg, None).await;
+
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        let r = client
+            .post(format!("http://{loop_proxy}/post-307-loop"))
+            .body("payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        let r = client
+            .head(format!("http://{loop_proxy}/head-303-loop"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        let r = client
+            .post(format!("http://{loop_proxy}/post-303-get-loop"))
+            .body("payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

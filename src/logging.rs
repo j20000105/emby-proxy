@@ -105,6 +105,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let expired = dir.join("emby-proxy.log.2020-01-01");
+        let yesterday = dir.join(format!(
+            "emby-proxy.log.{}",
+            (Utc::now().date_naive() - chrono::Duration::days(1)).format("%Y-%m-%d")
+        ));
         let today = dir.join(format!(
             "emby-proxy.log.{}",
             Utc::now().date_naive().format("%Y-%m-%d")
@@ -115,6 +119,7 @@ mod tests {
         let subdir = dir.join("emby-proxy.log.2020-01-02");
 
         std::fs::write(&expired, b"expired").unwrap();
+        std::fs::write(&yesterday, b"yesterday").unwrap();
         std::fs::write(&today, b"today").unwrap();
         std::fs::write(&unrelated, b"notes").unwrap();
         std::fs::write(&invalid_date, b"invalid").unwrap();
@@ -124,6 +129,16 @@ mod tests {
         prune(&dir, 30).unwrap();
 
         assert!(!expired.exists());
+        assert!(yesterday.exists());
+        assert!(today.exists());
+        assert!(unrelated.exists());
+        assert!(invalid_date.exists());
+        assert!(noncanonical.exists());
+        assert!(subdir.is_dir());
+
+        prune(&dir, 1).unwrap();
+
+        assert!(!yesterday.exists());
         assert!(today.exists());
         assert!(unrelated.exists());
         assert!(invalid_date.exists());
@@ -180,9 +195,21 @@ mod tests {
         };
         drop(access);
 
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(2));
+        for _ in 0..100 {
+            if Utc::now().date_naive() != today
+                || std::fs::read_to_string(&current)
+                    .map(|text| text.contains("req-1"))
+                    .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
             tokio::task::yield_now().await;
+        }
+        if Utc::now().date_naive() == today {
+            let text = std::fs::read_to_string(&current).unwrap();
+            assert!(text.starts_with("before restart\n"));
+            assert!(text.contains("req-1"));
         }
 
         let periodic_expired = dir.join("emby-proxy.log.2019-06-15");
