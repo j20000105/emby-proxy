@@ -407,8 +407,17 @@ async fn proxy(
                 {
                     method = Method::GET;
                     data = Bytes::new();
-                    headers.remove(header::CONTENT_TYPE);
-                    headers.remove(header::CONTENT_ENCODING);
+                    for name in [
+                        "content-type",
+                        "content-encoding",
+                        "content-language",
+                        "content-location",
+                        "content-range",
+                        "content-md5",
+                        "content-digest",
+                    ] {
+                        headers.remove(name);
+                    }
                 }
                 if next.origin() != url.origin() {
                     if !data.is_empty() {
@@ -1305,12 +1314,18 @@ mod tests {
                 "/landed",
                 any(
                     |method: Method, headers: HeaderMap, body: Bytes| async move {
-                        format!(
-                            "{}:{}:{}",
-                            method,
-                            body.len(),
-                            headers.contains_key(header::CONTENT_TYPE)
-                        )
+                        let has_rep_header = [
+                            "content-type",
+                            "content-encoding",
+                            "content-language",
+                            "content-location",
+                            "content-range",
+                            "content-md5",
+                            "content-digest",
+                        ]
+                        .iter()
+                        .any(|name| headers.contains_key(*name));
+                        format!("{}:{}:{}", method, body.len(), has_rep_header)
                     },
                 )
                 .post(|| async {
@@ -1432,6 +1447,8 @@ mod tests {
             let r = client
                 .post(format!("http://{follow_proxy}{rewrite}"))
                 .header(header::CONTENT_TYPE, "text/plain")
+                .header("content-digest", "sha-256=:AAAA:")
+                .header(header::CONTENT_RANGE, "bytes 0-6/7")
                 .body("payload")
                 .send()
                 .await

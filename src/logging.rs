@@ -9,7 +9,11 @@ use tracing_appender::non_blocking::WorkerGuard;
 const PREFIX: &str = "emby-proxy.log";
 
 pub fn prune(directory: &Path, days: u16) -> Result<()> {
-    let earliest = Utc::now().date_naive() - chrono::Duration::days(i64::from(days) - 1);
+    prune_at(directory, days, Utc::now().date_naive())
+}
+
+fn prune_at(directory: &Path, days: u16, today: NaiveDate) -> Result<()> {
+    let earliest = today - chrono::Duration::days(i64::from(days) - 1);
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -22,7 +26,8 @@ pub fn prune(directory: &Path, days: u16) -> Result<()> {
         else {
             continue;
         };
-        if let Ok(date) = NaiveDate::parse_from_str(suffix, "%Y-%m-%d")
+        if suffix.len() == 10
+            && let Ok(date) = NaiveDate::parse_from_str(suffix, "%Y-%m-%d")
             && date < earliest
             && date.to_string() == suffix
         {
@@ -32,15 +37,24 @@ pub fn prune(directory: &Path, days: u16) -> Result<()> {
     Ok(())
 }
 
+fn delay_until_next_utc_hour(now: chrono::DateTime<Utc>) -> Duration {
+    let elapsed = Duration::new(
+        now.timestamp().rem_euclid(3600) as u64,
+        now.timestamp_subsec_nanos().min(999_999_999),
+    );
+    Duration::from_secs(3600) - elapsed + Duration::from_millis(500)
+}
+
 pub fn init(directory: &str, days: u16) -> Result<WorkerGuard> {
     std::fs::create_dir_all(directory)?;
-    prune(Path::new(directory), days)?;
     // Use only calendar-based retention. The appender's count limit evicts a
     // file even when reopening today's log, and matches unrelated prefix files.
     let appender = tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix(PREFIX)
         .build(directory)?;
+    let now = Utc::now();
+    prune_at(Path::new(directory), days, now.date_naive())?;
     let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .lossy(false)
         .finish(appender);
@@ -50,14 +64,14 @@ pub fn init(directory: &str, days: u16) -> Result<WorkerGuard> {
         .with_ansi(false)
         .with_max_level(tracing::Level::INFO)
         .init();
+    // Anchor the UTC-hour-aligned interval before spawning so the first sweep
+    // shares the same clock instant as startup cleanup and cannot race startup.
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + delay_until_next_utc_hour(now),
+        Duration::from_secs(3600),
+    );
     let directory = PathBuf::from(directory);
     tokio::spawn(async move {
-        // Align hourly sweeps with UTC midnight rather than the startup minute.
-        let next_hour = 3600 - Utc::now().timestamp().rem_euclid(3600) as u64;
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(next_hour),
-            Duration::from_secs(3600),
-        );
         loop {
             interval.tick().await;
             let directory = directory.clone();
@@ -104,18 +118,15 @@ mod tests {
             std::env::temp_dir().join(format!("emby-proxy-log-prune-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
+        let reference = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
         let expired = dir.join("emby-proxy.log.2020-01-01");
-        let yesterday = dir.join(format!(
-            "emby-proxy.log.{}",
-            (Utc::now().date_naive() - chrono::Duration::days(1)).format("%Y-%m-%d")
-        ));
-        let today = dir.join(format!(
-            "emby-proxy.log.{}",
-            Utc::now().date_naive().format("%Y-%m-%d")
-        ));
+        let yesterday = dir.join("emby-proxy.log.2026-12-18");
+        let today = dir.join("emby-proxy.log.2026-12-19");
         let unrelated = dir.join("notes.txt");
         let invalid_date = dir.join("emby-proxy.log.not-a-date");
         let noncanonical = dir.join("emby-proxy.log.2020-1-1");
+        let negative_year = dir.join("emby-proxy.log.-2020-01-01");
+        let short_negative = dir.join("emby-proxy.log.-001-01-01");
         let subdir = dir.join("emby-proxy.log.2020-01-02");
 
         std::fs::write(&expired, b"expired").unwrap();
@@ -124,9 +135,11 @@ mod tests {
         std::fs::write(&unrelated, b"notes").unwrap();
         std::fs::write(&invalid_date, b"invalid").unwrap();
         std::fs::write(&noncanonical, b"not a rotated log").unwrap();
+        std::fs::write(&negative_year, b"negative year").unwrap();
+        std::fs::write(&short_negative, b"short negative year").unwrap();
         std::fs::create_dir_all(&subdir).unwrap();
 
-        prune(&dir, 30).unwrap();
+        prune_at(&dir, 30, reference).unwrap();
 
         assert!(!expired.exists());
         assert!(yesterday.exists());
@@ -134,16 +147,35 @@ mod tests {
         assert!(unrelated.exists());
         assert!(invalid_date.exists());
         assert!(noncanonical.exists());
+        assert!(negative_year.exists());
+        assert!(short_negative.exists());
         assert!(subdir.is_dir());
 
-        prune(&dir, 1).unwrap();
+        prune_at(&dir, 1, reference).unwrap();
 
         assert!(!yesterday.exists());
         assert!(today.exists());
         assert!(unrelated.exists());
         assert!(invalid_date.exists());
         assert!(noncanonical.exists());
+        assert!(negative_year.exists());
+        assert!(short_negative.exists());
         assert!(subdir.is_dir());
+
+        let before_midnight = chrono::DateTime::parse_from_rfc3339("2026-12-19T23:59:59.900Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            delay_until_next_utc_hour(before_midnight),
+            Duration::from_millis(600)
+        );
+        let exact_hour = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:00:00.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            delay_until_next_utc_hour(exact_hour),
+            Duration::from_millis(3_600_500)
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(prune(&dir, 30).is_err());
