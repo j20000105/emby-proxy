@@ -47,14 +47,18 @@ fn delay_until_next_utc_hour(now: chrono::DateTime<Utc>) -> Duration {
 
 pub fn init(directory: &str, days: u16) -> Result<WorkerGuard> {
     std::fs::create_dir_all(directory)?;
+    // Capture wall and monotonic clocks together before pruning or opening
+    // files so startup cleanup frees space first, cannot miss a UTC midnight
+    // rollover, and anchors the hourly sweep without startup drift or race.
+    let now = Utc::now();
+    let first_tick = tokio::time::Instant::now() + delay_until_next_utc_hour(now);
+    prune_at(Path::new(directory), days, now.date_naive())?;
     // Use only calendar-based retention. The appender's count limit evicts a
     // file even when reopening today's log, and matches unrelated prefix files.
     let appender = tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix(PREFIX)
         .build(directory)?;
-    let now = Utc::now();
-    prune_at(Path::new(directory), days, now.date_naive())?;
     let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .lossy(false)
         .finish(appender);
@@ -64,12 +68,7 @@ pub fn init(directory: &str, days: u16) -> Result<WorkerGuard> {
         .with_ansi(false)
         .with_max_level(tracing::Level::INFO)
         .init();
-    // Anchor the UTC-hour-aligned interval before spawning so the first sweep
-    // shares the same clock instant as startup cleanup and cannot race startup.
-    let mut interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + delay_until_next_utc_hour(now),
-        Duration::from_secs(3600),
-    );
+    let mut interval = tokio::time::interval_at(first_tick, Duration::from_secs(3600));
     let directory = PathBuf::from(directory);
     tokio::spawn(async move {
         loop {
@@ -120,6 +119,8 @@ mod tests {
 
         let reference = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
         let expired = dir.join("emby-proxy.log.2020-01-01");
+        let expired_30d = dir.join("emby-proxy.log.2026-11-19");
+        let kept_30d = dir.join("emby-proxy.log.2026-11-20");
         let yesterday = dir.join("emby-proxy.log.2026-12-18");
         let today = dir.join("emby-proxy.log.2026-12-19");
         let unrelated = dir.join("notes.txt");
@@ -130,6 +131,8 @@ mod tests {
         let subdir = dir.join("emby-proxy.log.2020-01-02");
 
         std::fs::write(&expired, b"expired").unwrap();
+        std::fs::write(&expired_30d, b"31st day").unwrap();
+        std::fs::write(&kept_30d, b"30th day").unwrap();
         std::fs::write(&yesterday, b"yesterday").unwrap();
         std::fs::write(&today, b"today").unwrap();
         std::fs::write(&unrelated, b"notes").unwrap();
@@ -142,6 +145,8 @@ mod tests {
         prune_at(&dir, 30, reference).unwrap();
 
         assert!(!expired.exists());
+        assert!(!expired_30d.exists());
+        assert!(kept_30d.exists());
         assert!(yesterday.exists());
         assert!(today.exists());
         assert!(unrelated.exists());
@@ -153,6 +158,7 @@ mod tests {
 
         prune_at(&dir, 1, reference).unwrap();
 
+        assert!(!kept_30d.exists());
         assert!(!yesterday.exists());
         assert!(today.exists());
         assert!(unrelated.exists());

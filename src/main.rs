@@ -415,6 +415,9 @@ async fn proxy(
                         "content-range",
                         "content-md5",
                         "content-digest",
+                        "repr-digest",
+                        "digest",
+                        "expect",
                     ] {
                         headers.remove(name);
                     }
@@ -1322,10 +1325,28 @@ mod tests {
                             "content-range",
                             "content-md5",
                             "content-digest",
+                            "repr-digest",
+                            "digest",
+                            "expect",
                         ]
                         .iter()
                         .any(|name| headers.contains_key(*name));
-                        format!("{}:{}:{}", method, body.len(), has_rep_header)
+                        let range = headers
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let if_range = headers
+                            .get(header::IF_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        format!(
+                            "{}:{}:{}:{}:{}",
+                            method,
+                            body.len(),
+                            has_rep_header,
+                            range,
+                            if_range
+                        )
                     },
                 )
                 .post(|| async {
@@ -1447,14 +1468,23 @@ mod tests {
             let r = client
                 .post(format!("http://{follow_proxy}{rewrite}"))
                 .header(header::CONTENT_TYPE, "text/plain")
-                .header("content-digest", "sha-256=:AAAA:")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header(header::CONTENT_LANGUAGE, "en")
+                .header(header::CONTENT_LOCATION, "/body")
                 .header(header::CONTENT_RANGE, "bytes 0-6/7")
+                .header("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==")
+                .header("content-digest", "sha-256=:AAAA:")
+                .header("repr-digest", "sha-256=:AAAA:")
+                .header("digest", "sha-256=AAAA")
+                .header(header::EXPECT, "100-continue")
+                .header(header::RANGE, "bytes=0-15")
+                .header(header::IF_RANGE, "\"etag-1\"")
                 .body("payload")
                 .send()
                 .await
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK);
-            assert_eq!(r.text().await.unwrap(), "GET:0:false");
+            assert_eq!(r.text().await.unwrap(), "GET:0:false:bytes=0-15:\"etag-1\"");
         }
 
         // Cross-origin 307 with non-empty POST body -> 502.
