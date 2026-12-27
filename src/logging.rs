@@ -87,7 +87,9 @@ pub fn init(directory: &str, days: u16) -> Result<WorkerGuard> {
 
 pub struct Access {
     pub id: String,
+    pub client_ip: Option<String>,
     pub scheme: &'static str,
+    pub http_version: &'static str,
     pub method: String,
     pub route: &'static str,
     pub started: Instant,
@@ -96,14 +98,31 @@ pub struct Access {
     pub bytes: u64,
     pub complete: bool,
     pub gate: &'static str,
+    pub client_ip_forwarded: bool,
+    pub client_ip_forwarded_hops: usize,
+    pub reject_reason: &'static str,
 }
 
 impl Drop for Access {
     fn drop(&mut self) {
-        tracing::info!(request_id=%self.id, scheme=self.scheme, method=%self.method, route=self.route,
-            status=self.status, redirects=self.redirects, bytes_streamed=self.bytes,
+        tracing::info!(
+            request_id=%self.id,
+            client_ip=self.client_ip.as_deref(),
+            scheme=self.scheme,
+            http_version=self.http_version,
+            method=%self.method,
+            route=self.route,
+            status=self.status,
+            redirects=self.redirects,
+            bytes_streamed=self.bytes,
             elapsed_ms=self.started.elapsed().as_millis() as u64,
-            complete=self.complete, gate=self.gate, "request finished");
+            complete=self.complete,
+            gate=self.gate,
+            client_ip_forwarded=self.client_ip_forwarded,
+            client_ip_forwarded_hops=self.client_ip_forwarded_hops,
+            reject_reason=self.reject_reason,
+            "request finished"
+        );
     }
 }
 
@@ -221,7 +240,9 @@ mod tests {
 
         let access = Access {
             id: "req-1".into(),
+            client_ip: Some("203.0.113.10".into()),
             scheme: "https",
+            http_version: "HTTP/2.0",
             method: "GET".into(),
             route: "playback",
             started: Instant::now(),
@@ -230,13 +251,34 @@ mod tests {
             bytes: 4096,
             complete: true,
             gate: "allow",
+            client_ip_forwarded: true,
+            client_ip_forwarded_hops: 2,
+            reject_reason: "none",
         };
         drop(access);
+        let legacy_access = Access {
+            id: "req-legacy".into(),
+            client_ip: None,
+            scheme: "http",
+            http_version: "HTTP/1.1",
+            method: "GET".into(),
+            route: "api",
+            started: Instant::now(),
+            status: 200,
+            redirects: 0,
+            bytes: 16,
+            complete: true,
+            gate: "off",
+            client_ip_forwarded: false,
+            client_ip_forwarded_hops: 0,
+            reject_reason: "none",
+        };
+        drop(legacy_access);
 
         for _ in 0..100 {
             if Utc::now().date_naive() != today
                 || std::fs::read_to_string(&current)
-                    .map(|text| text.contains("req-1"))
+                    .map(|text| text.contains("req-1") && text.contains("req-legacy"))
                     .unwrap_or(false)
             {
                 break;
@@ -247,7 +289,9 @@ mod tests {
         if Utc::now().date_naive() == today {
             let text = std::fs::read_to_string(&current).unwrap();
             assert!(text.starts_with("before restart\n"));
-            assert!(text.contains("req-1"));
+            assert!(text.contains("req-1") && text.contains("\"client_ip\":\"203.0.113.10\""));
+            let legacy_line = text.lines().find(|l| l.contains("req-legacy")).unwrap();
+            assert!(!legacy_line.contains("client_ip\":"), "{legacy_line}");
         }
 
         let periodic_expired = dir.join("emby-proxy.log.2019-06-15");

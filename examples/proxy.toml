@@ -1,14 +1,26 @@
+# HTTP listener. Set listen = "" (with tls_listen configured) to disable plain HTTP.
 listen = "0.0.0.0:80"
 # Optional HTTPS listener: set all three together. An external ACME client
 # renews the PEM files; `emby-proxy reload` switches new handshakes to them.
 # tls_listen = "0.0.0.0:443"
 # tls_certificate = "/etc/emby-proxy/tls/fullchain.pem"
 # tls_private_key = "/etc/emby-proxy/tls/privkey.pem"
+# Optional exact DNS hostnames accepted on HTTPS (rejects missing/unknown SNI
+# during handshake and requires Host/:authority to match SNI without fallback).
+# tls_allowed_hosts = ["edge.example.com"]
+# Optional explicit opt-in for HTTP/2 (ALPN h2) on HTTPS (default false = http/1.1 only).
+# tls_http2 = true
 # Required: replace the empty value with your origin, e.g. https://origin.example.com.
 # This template intentionally fails validation until an origin is supplied.
 default_upstream = ""
 # Optional core playback gate. Empty/absent preserves ordinary proxy behavior.
 # playback_auth_url = "https://origin.example.com/System/Ext/PlaybackAccess"
+# Optional canonical client IP forwarding header sent only over HTTPS to exact
+# authorized upstream/redirect hostnames (set both together).
+# client_ip_header = "X-Client-IP"
+# client_ip_forward_hosts = ["origin.example.com", "media.example.com"]
+# Optional extra inbound request headers (and hyphen/underscore aliases) to strip.
+# strip_request_headers = ["X-Origin-Auth", "X-Client-Proxy"]
 log_directory = "/var/log/emby-proxy"
 control_socket = "/run/emby-proxy/control.sock"
 log_retention_days = 30

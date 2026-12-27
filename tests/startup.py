@@ -95,8 +95,12 @@ def main() -> None:
             )
             assert json.loads(checked.stdout) == {
                 "valid": True,
+                "http_enabled": True,
                 "playback_auth_enabled": case.playback_auth_enabled,
                 "tls_enabled": False,
+                "tls_strict_hosts_enabled": False,
+                "tls_http2_enabled": False,
+                "client_ip_forwarding_enabled": False,
             }
             assert not logs.exists() and not control.exists()
         for flag in ("--help", "--version"):

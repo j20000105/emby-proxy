@@ -100,7 +100,15 @@ tls_private_key = "{live.private_key}"
             )
 
         checked = parse_json_object(cli("--check-config-json").stdout)
-        assert checked == {"valid": True, "playback_auth_enabled": False, "tls_enabled": True}, checked
+        assert checked == {
+            "valid": True,
+            "http_enabled": True,
+            "playback_auth_enabled": False,
+            "tls_enabled": True,
+            "tls_strict_hosts_enabled": False,
+            "tls_http2_enabled": False,
+            "client_ip_forwarding_enabled": False,
+        }, checked
         process = subprocess.Popen([str(binary), "--config", str(config)])
         try:
             deadline = time.monotonic() + 10

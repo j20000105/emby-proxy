@@ -10,13 +10,7 @@ use rustls::{
     server::{ClientHello, ParsedCertificate, ResolvesServerCert},
     sign::CertifiedKey,
 };
-use std::{
-    io::Read,
-    net::SocketAddr,
-    path::Path,
-    sync::{Arc, RwLock},
-    time::Duration,
-};
+use std::{io::Read, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, mpsc},
@@ -82,34 +76,38 @@ pub fn load_key(certificate: &Path, private_key: &Path) -> Result<Arc<CertifiedK
     Ok(Arc::new(certified))
 }
 
-/// The one certificate served for every SNI name, replaceable at runtime.
-#[derive(Debug)]
-pub struct Certificates(RwLock<Arc<CertifiedKey>>);
-
-impl Certificates {
-    pub fn new(key: Arc<CertifiedKey>) -> Self {
-        Self(RwLock::new(key))
+/// Select a certificate for `client_hello`, enforcing an optional exact SNI allowlist.
+pub fn select_cert(
+    key: &Arc<CertifiedKey>,
+    allowed_hosts: Option<&[String]>,
+    client_hello: ClientHello<'_>,
+) -> Option<Arc<CertifiedKey>> {
+    if let Some(allowed) = allowed_hosts {
+        let sni = client_hello
+            .server_name()
+            .and_then(crate::config::normalize_strict_domain)?;
+        if allowed.binary_search(&sni).is_err() {
+            return None;
+        }
     }
-
-    pub fn replace(&self, key: Arc<CertifiedKey>) {
-        *self.0.write().expect("certificate lock poisoned") = key;
-    }
+    Some(key.clone())
 }
 
-impl ResolvesServerCert for Certificates {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.read().expect("certificate lock poisoned").clone())
-    }
-}
-
-pub fn server_config(certificates: Arc<Certificates>) -> Arc<ServerConfig> {
+pub fn server_config(
+    resolver: Arc<dyn ResolvesServerCert>,
+    enable_http2: bool,
+) -> Arc<ServerConfig> {
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
         .with_safe_default_protocol_versions()
         .expect("aws-lc-rs supports the default TLS versions")
         .with_no_client_auth()
-        .with_cert_resolver(certificates);
-    // The HTTP server speaks HTTP/1.1 only (including Emby WebSocket upgrades).
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        .with_cert_resolver(resolver);
+    // Preserve HTTP/1.1-only ALPN unless HTTP/2 is explicitly enabled.
+    config.alpn_protocols = if enable_http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     Arc::new(config)
 }
 
@@ -170,9 +168,17 @@ impl TlsListener {
             accept,
         })
     }
+    pub async fn accept(&mut self) -> (TlsStream<TcpStream>, SocketAddr) {
+        // The accept task owns a sender for as long as this listener exists.
+        self.ready.recv().await.expect("TLS accept loop stopped")
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
 }
 
-fn connection_error(error: &std::io::Error) -> bool {
+pub fn connection_error(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::ConnectionRefused
@@ -187,26 +193,31 @@ impl Drop for TlsListener {
     }
 }
 
-impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        // The accept task owns a sender for as long as this listener exists.
-        self.ready.recv().await.expect("TLS accept loop stopped")
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(self.local)
-    }
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use axum::serve::Listener;
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::RwLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug)]
+    struct TestCertificates(RwLock<(Arc<CertifiedKey>, Option<Vec<String>>)>);
+
+    impl TestCertificates {
+        fn new(key: Arc<CertifiedKey>, allowed_hosts: Option<Vec<String>>) -> Self {
+            Self(RwLock::new((key, allowed_hosts)))
+        }
+
+        fn replace(&self, key: Arc<CertifiedKey>, allowed_hosts: Option<Vec<String>>) {
+            *self.0.write().expect("certificate lock poisoned") = (key, allowed_hosts);
+        }
+    }
+
+    impl ResolvesServerCert for TestCertificates {
+        fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            let state = self.0.read().expect("certificate lock poisoned");
+            select_cert(&state.0, state.1.as_deref(), client_hello)
+        }
+    }
 
     pub struct Pair {
         pub dir: PathBuf,
@@ -243,6 +254,19 @@ pub mod tests {
             private_key,
             ca_pem,
         }
+    }
+
+    pub fn https_client_http1(pair: &Pair, name: &str, addr: SocketAddr) -> reqwest::Client {
+        ensure_crypto_provider();
+        reqwest::Client::builder()
+            .http1_only()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_pem(pair.ca_pem.as_bytes()).unwrap())
+            .resolve(name, addr)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap()
     }
 
     pub fn https_client(pair: &Pair, name: &str, addr: SocketAddr) -> reqwest::Client {
@@ -324,18 +348,19 @@ pub mod tests {
     async fn listener_serves_replaced_certificates_and_survives_bad_clients() {
         let first = pair(&["proxy.example.com"]);
         let second = pair(&["proxy.example.com"]);
-        let certificates = Arc::new(Certificates::new(
+        let certificates = Arc::new(TestCertificates::new(
             load_key(&first.certificate, &first.private_key).unwrap(),
+            None,
         ));
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut listener = TlsListener::new(
             tcp,
-            server_config(certificates.clone()),
+            server_config(certificates.clone(), false),
             Duration::from_millis(300),
             8,
         )
         .unwrap();
-        let addr = listener.local_addr().unwrap();
+        let addr = listener.local_addr();
         let server = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await;
@@ -362,29 +387,32 @@ pub mod tests {
             .unwrap();
 
         let url = "https://proxy.example.com/";
-        let response = https_client(&first, "proxy.example.com", addr)
+        let response = https_client_http1(&first, "proxy.example.com", addr)
             .get(url)
             .send()
             .await
             .unwrap();
         assert_eq!(response.text().await.unwrap(), "ok");
         assert!(
-            https_client(&second, "proxy.example.com", addr)
+            https_client_http1(&second, "proxy.example.com", addr)
                 .get(url)
                 .send()
                 .await
                 .is_err()
         );
 
-        certificates.replace(load_key(&second.certificate, &second.private_key).unwrap());
-        let response = https_client(&second, "proxy.example.com", addr)
+        certificates.replace(
+            load_key(&second.certificate, &second.private_key).unwrap(),
+            None,
+        );
+        let response = https_client_http1(&second, "proxy.example.com", addr)
             .get(url)
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
         assert!(
-            https_client(&first, "proxy.example.com", addr)
+            https_client_http1(&first, "proxy.example.com", addr)
                 .get(url)
                 .send()
                 .await
@@ -402,20 +430,135 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn handshake_limit_queues_connections_until_a_slot_frees() {
-        let pair = pair(&["proxy.example.com"]);
-        let certificates = Arc::new(Certificates::new(
-            load_key(&pair.certificate, &pair.private_key).unwrap(),
+    async fn strict_allowed_hosts_rejects_empty_unknown_and_subdomain_sni_without_certificate() {
+        let cert_pair = pair(&[
+            "proxy.example.com",
+            "alt.example.com",
+            "sub.proxy.example.com",
+        ]);
+        let key = load_key(&cert_pair.certificate, &cert_pair.private_key).unwrap();
+        let certificates = Arc::new(TestCertificates::new(
+            key.clone(),
+            Some(vec!["proxy.example.com".to_owned()]),
         ));
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut listener = TlsListener::new(
             tcp,
-            server_config(certificates),
+            server_config(certificates.clone(), true),
+            Duration::from_secs(2),
+            8,
+        )
+        .unwrap();
+        let addr = listener.local_addr();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await;
+                let alpn = stream.get_ref().1.alpn_protocol().map(|v| v.to_vec());
+                tokio::spawn(async move {
+                    let _ = stream.write_all(alpn.as_deref().unwrap_or(b"none")).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(cert_pair.ca_pem.as_bytes()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let make_connector = |alpn: Vec<Vec<u8>>, enable_sni: bool| {
+            let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            client_cfg.alpn_protocols = alpn;
+            client_cfg.enable_sni = enable_sni;
+            tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
+        };
+
+        // Missing SNI (bare IP / enable_sni=false) fails handshake without sending certificate.
+        let no_sni = make_connector(vec![b"http/1.1".to_vec()], false);
+        let err = no_sni
+            .connect(
+                rustls::pki_types::ServerName::try_from("proxy.example.com").unwrap(),
+                TcpStream::connect(addr).await.unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        // Unknown SNI, subdomain SNI, and unlisted alt SNI fail at handshake.
+        let with_sni = make_connector(vec![b"h2".to_vec(), b"http/1.1".to_vec()], true);
+        for bad_sni in [
+            "other.example.com",
+            "sub.proxy.example.com",
+            "alt.example.com",
+        ] {
+            assert!(
+                with_sni
+                    .connect(
+                        rustls::pki_types::ServerName::try_from(bad_sni).unwrap(),
+                        TcpStream::connect(addr).await.unwrap(),
+                    )
+                    .await
+                    .is_err(),
+                "{bad_sni}"
+            );
+        }
+
+        // Exact allowed SNI succeeds and negotiates h2 when offered.
+        let mut ok_stream = with_sni
+            .connect(
+                rustls::pki_types::ServerName::try_from("PROXY.EXAMPLE.COM").unwrap(),
+                TcpStream::connect(addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut negotiated = Vec::new();
+        ok_stream.read_to_end(&mut negotiated).await.unwrap();
+        assert_eq!(negotiated, b"h2");
+
+        // Reloading allowed_hosts immediately swaps accepted SNI.
+        certificates.replace(key, Some(vec!["alt.example.com".to_owned()]));
+        assert!(
+            with_sni
+                .connect(
+                    rustls::pki_types::ServerName::try_from("proxy.example.com").unwrap(),
+                    TcpStream::connect(addr).await.unwrap(),
+                )
+                .await
+                .is_err()
+        );
+        let mut alt_stream = with_sni
+            .connect(
+                rustls::pki_types::ServerName::try_from("alt.example.com").unwrap(),
+                TcpStream::connect(addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut alt_alpn = Vec::new();
+        alt_stream.read_to_end(&mut alt_alpn).await.unwrap();
+        assert_eq!(alt_alpn, b"h2");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn handshake_limit_queues_connections_until_a_slot_frees() {
+        let pair = pair(&["proxy.example.com"]);
+        let certificates = Arc::new(TestCertificates::new(
+            load_key(&pair.certificate, &pair.private_key).unwrap(),
+            None,
+        ));
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut listener = TlsListener::new(
+            tcp,
+            server_config(certificates, false),
             Duration::from_millis(400),
             1,
         )
         .unwrap();
-        let addr = listener.local_addr().unwrap();
+        let addr = listener.local_addr();
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await;
@@ -432,7 +575,7 @@ pub mod tests {
         let _silent = TcpStream::connect(addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let started = std::time::Instant::now();
-        let response = https_client(&pair, "proxy.example.com", addr)
+        let response = https_client_http1(&pair, "proxy.example.com", addr)
             .get("https://proxy.example.com/")
             .send()
             .await

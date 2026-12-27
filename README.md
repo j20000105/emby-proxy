@@ -60,32 +60,81 @@ cp examples/proxy.toml proxy.toml
 独立域名回源通过 TOML `[routes]` 配置；忽略 Host 大小写和端口。
 程序不使用环境变量中的 HTTP 代理。
 
-## 可选 HTTPS 入口
+## 可选 HTTPS 入口与严格域名模式
 
 ```toml
+# 可选：设为 "" 关闭明文 HTTP 监听（须同时配置 tls_listen，不响应明文、不重定向）。
+listen = ""
 tls_listen = "0.0.0.0:443"
 tls_certificate = "/etc/emby-proxy/tls/fullchain.pem"
 tls_private_key = "/etc/emby-proxy/tls/privkey.pem"
+# 可选：仅允许精确列出的域名完成 TLS 握手与请求转发（省略时保持兼容旧行为）。
+tls_allowed_hosts = ["edge.example.com"]
+# 可选：显式开启 HTTPS 入口的 HTTP/2（ALPN h2，默认关闭以保持旧实例 http/1.1 行为不变）。
+tls_http2 = true
 ```
 
-三项必须同时设置或同时省略；省略时只有 HTTP 入口，行为与以前相同。
-HTTP `listen` 继续工作，两个入口的转发逻辑一致，只是发给源站的
-`X-Forwarded-Proto` 分别为 `http` 和 `https`；访问日志增加 `scheme` 字段。
+`tls_listen`、`tls_certificate`、`tls_private_key` 三项必须同时设置或同时省略；
+省略时只有 HTTP 入口，行为与以前相同。`listen` 与 `tls_listen` 至少启用一项；
+当两者同时启用时，转发逻辑一致，发给源站的 `X-Forwarded-Proto` 分别为 `http` 和 `https`。
+`--check-config-json` 只输出布尔字段（`valid`、`http_enabled`、`tls_enabled`、
+`tls_strict_hosts_enabled`、`tls_http2_enabled`、`client_ip_forwarding_enabled`、
+`playback_auth_enabled`），不输出 URL、域名、头名或任何私钥内容。
 
 证书文件为 PEM：证书链（叶证书在前）及其私钥（PKCS#8、PKCS#1 RSA 或
 SEC1 EC），路径须为绝对路径。启动和 `--check-config` 都会加载并核对公私钥
-匹配，`--check-config-json` 增加 `tls_enabled`。程序本身不申请证书，由外部
-ACME 客户端续期（例如用 DNS-01 签发泛域名证书）：原子替换两个文件后执行
+匹配。程序本身不申请证书，由外部 ACME 客户端续期：原子替换两个文件后执行
 `emby-proxy reload` 或 `systemctl reload emby-proxy`。reload 随整份配置重新
 加载并核对证书，之后的新握手使用新证书，已建立的连接（包括正在播放的视频流）
 不受影响；文件缺失、格式错误或公私钥不匹配时整份 reload 被拒绝，继续使用
-旧证书。证书路径可热重载，增删或修改 `tls_listen` 需要重启。
+旧证书。证书路径和 `tls_allowed_hosts` 可热重载，增删或修改 `listen`、`tls_listen`
+或 `tls_http2` 需要重启。
 
-只提供 HTTP/1.1（ALPN `http/1.1`），TLS 1.2/1.3 使用 rustls 的安全默认套件。
-握手在独立任务中完成，限时 10 秒，慢速或无响应的客户端不会阻塞其他连接。
-所有 SNI 使用同一张证书，按需使用泛域名或多域名证书。服务以 systemd
-`DynamicUser` 运行时，让私钥仅对一个固定组可读（如 `root:<组> 0640`），
+HTTPS 入口默认仅公布 `http/1.1`（与旧版本一致）；显式设置 `tls_http2 = true` 后按 TLS
+ALPN 严格绑定协议：协商 `h2` 时仅运行 HTTP/2（不启用 Extended CONNECT，并将 HTTP/2
+拆分的多条 `Cookie` 在校验后按 RFC 9113 以 `; ` 合并再转发），协商 `http/1.1` 或未协商
+ALPN 时仅运行 HTTP/1.1（保留 Emby WebSocket 升级）；明文 HTTP 入口始终仅运行 HTTP/1.1。
+停机排空受 15 秒上限保护，防止未完成握手或无响应连接阻塞退出。TLS 1.2/1.3 使用 rustls
+的安全默认套件。握手在独立任务中完成，限时 10 秒，最多并发 1024 个握手，慢速或无响应的
+客户端不会阻塞其他连接。
+
+设置 `tls_allowed_hosts` 后，HTTPS 启用严格精确域名模式（不接受通配符、端口、URL
+或 IP 字面量，仅忽略大小写与单个末尾句点）：
+
+- 裸 IP 访问、空 SNI、未知域名或未显式列出的子域名在 TLS 握手阶段直接拒绝，不发送任何证书。
+- 握手后的 HTTP/1.1 `Host` 或 HTTP/2 `:authority`（同时提供 `Host` 时必须一致）必须规范化
+  且与已协商 SNI 完全一致，禁止未知主机回退到默认回源；缺失、畸形或冲突返回 `400`，
+  与 SNI 不一致或不在白名单返回 `421`。
+
+服务以 systemd `DynamicUser` 运行时，让私钥仅对一个固定组可读（如 `root:<组> 0640`），
 并在单元中加 `SupplementaryGroups=<组>`，不要把私钥设为所有人可读。
+
+## 可选真实客户端 IP 透传与请求头清理
+
+```toml
+client_ip_header = "X-Client-IP"
+client_ip_forward_hosts = ["origin.example.com", "media.example.com"]
+strip_request_headers = ["X-Origin-Auth", "X-Client-Proxy"]
+```
+
+- `client_ip_header` 与 `client_ip_forward_hosts` 必须成对配置或同时省略；未配置时行为不变
+  （继续沿用原有首跳 `X-Forwarded-For`）。启用后不再发送 `X-Forwarded-For`，真实客户端 IP
+  仅通过 `client_ip_header` 发给明确授权的目标，未授权首跳与跳转均不收到真实 IP。
+- 入站请求在转发前先移除 hop-by-hop 头（含 `Connection` 提名头的连字符/下划线别名）、
+  `X-Forwarded-*` 族及其他常见真实 IP 头、所配置的 `client_ip_header` 以及
+  `strip_request_headers` 中的全部同名头与连字符/下划线别名（例如 `X_Client_IP`、
+  `X_Origin_Auth`），确保客户端无法伪造或偷渡来源标识、鉴权头或内部标记。
+- 仅当目标为精确列在 `client_ip_forward_hosts` 的 HTTPS 主机时（本地测试启用
+  `allow_private_upstreams = true` 时允许 HTTP），才用真实 TCP 对端地址的单值规范化
+  IPv4/IPv6（IPv4-mapped IPv6 自动规范为 IPv4，无端口、无重复、无列表）逐跳重建
+  `client_ip_header`。
+- 跨源跟随允许的重定向（例如播放节点）时，依然严格剥离客户端认证头（`Authorization`、
+  `X-Emby-Token`、`Cookie` 等），仅当跳转目标也在 `client_ip_forward_hosts` 内时专门重新生成
+  单值客户端 IP 头；未列出的外部重定向（例如第三方 CDN）直接返回给客户端，不发请求也不泄露该头。
+- `client_ip_header`、`client_ip_forward_hosts`、`strip_request_headers` 与 `tls_allowed_hosts`
+  及证书随同一运行快照原子热重载。
+- `client_ip_header` 禁止使用保留的协议、认证或标准转发头；`strip_request_headers` 禁止
+  包含 HTTP 帧控制头、代理生成的转发/鉴权固定头或与 `client_ip_header` 冲突的规范头名。
 
 ## 可选播放鉴权
 
@@ -159,7 +208,8 @@ sudo emby-proxy reload           # 校验成功后才重载；等待服务确认
 查询命令显示磁盘配置；保存文件后尚未 reload 的内容不会影响运行中的路由。
 
 可热重载：默认回源、域名映射、跳转次数、重定向域名策略、连接/读取超时、单请求体大小、
-内网回源策略、HTTPS 证书文件及其内容。超时范围为 1–86400 秒。
+内网回源策略、HTTPS 证书文件及其内容、`tls_allowed_hosts`、`client_ip_header`、
+`client_ip_forward_hosts`、`strip_request_headers`。超时范围为 1–86400 秒。
 `listen`、`tls_listen`、`log_directory`、`log_retention_days`、`max_buffered_request_bytes`、
 `control_socket` 在启动时建立资源，修改后必须 `systemctl restart emby-proxy`；
 此时 `reload` 会拒绝整份变更。服务启动前也会校验配置。
@@ -194,8 +244,10 @@ socket 路径和日志目录；本地开发需配置可写路径。`reload --soc
   DNS 结果。`allow_private_upstreams = true` 仅供可信内网和本地测试。
 - 读取超时作用于等待上游数据的空闲阶段，不限制视频总时长。
 - JSON 日志按 UTC 日期滚动，启动和每小时清理过期日志，最多保留最近
-  30 个日期。记录请求 ID、类型、状态、重定向次数、流量和时长，不记录
-  查询参数、认证头或签名 URL。
+  30 个日期。记录请求 ID、协议版本、类型、状态、重定向次数、客户端 IP 透传标记与跳数、
+  固定拒绝原因枚举、流量和时长；仅在显式启用 `tls_allowed_hosts` 或 `client_ip_header`
+  时额外记录规范化 `client_ip`（未启用旧实例保持不记录）。不记录查询参数、认证头、
+  外部重定向目标主机、剥离头取值或签名 URL。
 
 ## 验证与构建
 
@@ -211,6 +263,8 @@ python3 tests/playback_auth.py target/debug/emby-proxy
 python3 tests/follow_redirects.py target/debug/emby-proxy
 python3 tests/management.py target/debug/emby-proxy
 python3 tests/startup.py target/debug/emby-proxy
+python3 tests/tls.py target/debug/emby-proxy
+python3 tests/strict_tls_client_ip.py target/debug/emby-proxy
 bash tests/installer.sh
 ```
 

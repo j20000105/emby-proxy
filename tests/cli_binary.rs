@@ -316,7 +316,12 @@ async fn binary_daemon_serves_https_and_rejects_missing_certificates_before_list
         .unwrap();
     assert!(json.status.success());
     let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["valid"], true);
+    assert_eq!(json["http_enabled"], true);
     assert_eq!(json["tls_enabled"], true);
+    assert_eq!(json["tls_strict_hosts_enabled"], false);
+    assert_eq!(json["tls_http2_enabled"], false);
+    assert_eq!(json["client_ip_forwarding_enabled"], false);
 
     let child = Command::new(BIN)
         .args(["--config", config_path.to_str().unwrap()])
@@ -374,4 +379,111 @@ async fn binary_daemon_serves_https_and_rejects_missing_certificates_before_list
         assert!(!stderr.contains("PRIVATE KEY"));
         assert!(TcpListener::bind(tls_listen).is_ok() && TcpListener::bind(listen).is_ok());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_daemon_supports_https_only_mode_with_http_disabled() {
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let (mut conn, _) = upstream.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = conn.read(&mut buf).await;
+                let _ = conn
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let dir = TempDir::new();
+    let generated =
+        rcgen::generate_simple_self_signed(vec!["strict.example.com".to_owned()]).unwrap();
+    let certificate = dir.path().join("fullchain.pem");
+    let private_key = dir.path().join("privkey.pem");
+    fs::write(&certificate, generated.cert.pem()).unwrap();
+    fs::write(&private_key, generated.signing_key.serialize_pem()).unwrap();
+    let config_path = dir.path().join("proxy.toml");
+    let socket_path = dir.path().join("control.sock");
+    let tls_listen = free_local_addr();
+    fs::write(
+        &config_path,
+        format!(
+            "listen = \"\"\n\
+             tls_listen = \"{tls_listen}\"\n\
+             tls_certificate = \"{}\"\n\
+             tls_private_key = \"{}\"\n\
+             tls_allowed_hosts = [\"strict.example.com\"]\n\
+             tls_http2 = true\n\
+             default_upstream = \"http://{upstream_addr}\"\n\
+             allow_private_upstreams = true\n\
+             log_directory = \"{}\"\n\
+             control_socket = \"{}\"\n",
+            certificate.display(),
+            private_key.display(),
+            dir.path().join("logs").display(),
+            socket_path.display(),
+        ),
+    )
+    .unwrap();
+
+    let json = Command::new(BIN)
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "--check-config-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["valid"], true);
+    assert_eq!(json["http_enabled"], false);
+    assert_eq!(json["tls_enabled"], true);
+    assert_eq!(json["tls_strict_hosts_enabled"], true);
+    assert_eq!(json["tls_http2_enabled"], true);
+    assert_eq!(json["client_ip_forwarding_enabled"], false);
+
+    let child = Command::new(BIN)
+        .args(["--config", config_path.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(Some(child));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(socket_path.exists() && TcpStream::connect(tls_listen).is_ok()) {
+        assert!(Instant::now() < deadline, "HTTPS-only daemon did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(generated.cert.pem().as_bytes()).unwrap(),
+        )
+        .resolve("strict.example.com", tls_listen)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let resp = client
+        .get("https://strict.example.com/System/Info")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "ok");
+
+    let mut child = guard.0.take().unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-s", "TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(child.wait().unwrap().success());
 }

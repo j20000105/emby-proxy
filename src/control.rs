@@ -210,12 +210,12 @@ mod tests {
         let budget = Arc::new(tokio::sync::Semaphore::new(
             config.max_buffered_request_bytes as usize,
         ));
-        let app = crate::build_app(config, budget, crate::playback_auth::Limits::new()).unwrap();
+        let app =
+            crate::build_app(config, budget, crate::playback_auth::Limits::new(), None).unwrap();
         Arc::new(Shared {
             current: RwLock::new(Arc::new(app)),
             path: Some(canonical),
             reload_lock: tokio::sync::Mutex::new(()),
-            certificates: None,
         })
     }
 
@@ -447,7 +447,7 @@ mod tests {
         assert!(format!("{err:#}").contains("requires a service restart"));
         assert_eq!(
             shared.snapshot().config.listen,
-            "127.0.0.1:18080".parse().unwrap()
+            Some("127.0.0.1:18080".parse().unwrap())
         );
     }
 

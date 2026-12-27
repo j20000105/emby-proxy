@@ -490,3 +490,91 @@ and runs all suites against it. Staging real-playback and playback-auth
 acceptance against the published static artifact remains a pending deployment
 gate in the private deployment repository prior to production cutover; redacted
 results will be appended after verification.
+
+## Strict domain TLS, HTTP/2, HTTP-off mode and canonical client IP forwarding
+
+Date: 2026-12-27. Adds backward-compatible, explicitly opted-in controls while
+preserving legacy behavior for unconfigured instances:
+
+- Optional disabling of the plain HTTP listener (`listen = ""`) when
+  `tls_listen` is configured, ensuring no plaintext TCP listener is bound and
+  no HTTP-to-HTTPS redirect is served; toggling `listen` remains restart-only.
+- Exact-domain strict TLS (`tls_allowed_hosts`, hot-reloadable): missing SNI
+  (bare IP), unknown SNI, and unlisted subdomains fail during the TLS handshake
+  with zero certificate sent; post-handshake HTTP/1.1 `Host` or HTTP/2
+  `:authority` (and `Host` when both are present) must normalize to the exact
+  negotiated SNI without unknown-host fallback (`400` on missing/malformed/
+  conflicting headers, `421` on SNI/Host mismatch or post-reload removal).
+- Explicit opt-in HTTP/2 (`tls_http2 = true`, default `false`, restart-only):
+  HTTPS binds protocol selection strictly to TLS ALPN (`h2` without Extended
+  CONNECT, coalescing split HTTP/2 `Cookie` fields with `; ` per RFC 9113
+  before forwarding; `http/1.1` or no ALPN serves HTTP/1.1 with WebSocket
+  upgrades); plain HTTP remains HTTP/1.1 only (h2c disabled). Graceful shutdown
+  draining is bounded to 15 seconds across HTTP/1.1, HTTP/2, and upgraded
+  WebSockets.
+- Configurable single-value canonical client IP forwarding (`client_ip_header`
+  + `client_ip_forward_hosts`, all-or-nothing, exact DNS hosts, HTTPS-only in
+  production, hot-reloadable) and inbound header stripping
+  (`strip_request_headers`, hot-reloadable): removes `X-Forwarded-*`, other
+  real-IP headers, fixed hop-by-hop/framing aliases, `Connection`-nominated
+  header aliases, `client_ip_header`, and `strip_request_headers` across all
+  hyphen/underscore variants; omits `X-Forwarded-For` when `client_ip_header`
+  is active; rebuilds a single canonical IPv4/IPv6 (canonicalizing IPv4-mapped
+  IPv6 to IPv4, no port/list/duplicates) strictly per authorized hop,
+  regenerating it on authorized cross-origin redirects while keeping client
+  auth headers stripped and external passthrough redirects untouched.
+- Unified atomic `Arc<App>` snapshot for TLS keys, `tls_allowed_hosts`, routes,
+  playback auth, and forwarding rules. Sanitized JSON logs drop external
+  redirect hostnames and emit `client_ip` only when `tls_allowed_hosts` or
+  `client_ip_header` is configured.
+
+Pass 1 — independent read-only Codex code review (verdict: `fix first`, 1 high,
+6 medium, 1 low, plus test/CI observations). Addressed all findings:
+
+- Stopped emitting `X-Forwarded-For` when `client_ip_header` is configured so
+  unauthorized initial hops never receive the real client IP.
+- Replaced `axum::serve` auto-detection with ALPN-bound `hyper` HTTP/1.1 and
+  HTTP/2 servers (plain HTTP strictly HTTP/1.1, HTTP/2 without Extended CONNECT).
+- Expanded forwarding/real-IP stripping and canonicalized `Connection`-nominated
+  header aliases.
+- Unified TLS key and `tls_allowed_hosts` into `App` (`Shared` implements
+  `ResolvesServerCert`) to eliminate the two-lock reload window.
+- Rejected proxy-generated headers (`x-forwarded-for`, `x-forwarded-host`,
+  `x-forwarded-proto`, `x-emby-token`) in `strip_request_headers`.
+- Restricted authority port parsing to non-empty ASCII digits (rejecting `+443`).
+- Coalesced split HTTP/2 `Cookie` headers with `; ` before upstream forwarding.
+- Removed `upstream_host` from redirect follow logs and added per-hop/final-hop
+  forwarding counters (`client_ip_forwarded`, `client_ip_forwarded_hops`).
+
+Pass 2 — second independent read-only Codex code review (verdict: `fix first`,
+0 high, 4 medium, 3 low, 1 nit). Addressed all findings:
+
+- Added a 15-second shutdown drain ceiling (`serve_with_drain_timeout`) and
+  included upgraded WebSocket tunnels in drain tracking, with a stalled
+  incomplete HTTP/2 handshake shutdown test.
+- Scoped `client_ip` access logging to instances that explicitly enable
+  `tls_allowed_hosts` or `client_ip_header`, preserving legacy log privacy.
+- Extended canonical underscore-alias stripping to fixed hop-by-hop and framing
+  headers (`Proxy_Authorization`, `Proxy_Connection`, `Keep_Alive`,
+  `Transfer_Encoding`, `Content_Length`, etc.).
+- Fixed the strict Pyright type annotation in `tests/strict_tls_client_ip.py`.
+- Added explicit `tls_http2` opt-in (`false` by default) so legacy HTTPS
+  instances keep `http/1.1`-only ALPN unchanged.
+- Strengthened ALPN/h2c negative tests with real `hyper` HTTP/2 client
+  handshakes and zero-upstream-hit assertions, and replaced sleep-based HTTP/2
+  streaming timing checks with a deterministic event-gated streaming fixture.
+
+Pass 3 — final independent read-only Codex verification review (verdict:
+`ship`, 0 blocking findings; one non-blocking low note regarding fixed sleep
+delays in two Rust shutdown unit tests).
+
+Validation: formatting (`cargo fmt --check`), Clippy with warnings denied, 47
+unit and 5 CLI binary tests (98.02% total line coverage: `config.rs` 99.78%,
+`tls.rs` 98.64%, `main.rs` 98.12%), `ruff check tests/`, strict `pyright` (0
+errors, 0 warnings), all seven Python protocol/TLS/strict suites
+(`protocol.py`, `playback_auth.py`, `follow_redirects.py`, `management.py`,
+`startup.py`, `tls.py`, `strict_tls_client_ip.py`), `bash -n`,
+`tests/installer.sh`, and public-repo privacy scan pass locally. CI must
+rebuild and validate the static `x86_64-unknown-linux-musl` artifact on `main`;
+tagging/release and real-playback acceptance remain gated in the private
+deployment repository.

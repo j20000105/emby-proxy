@@ -8,19 +8,19 @@ mod tls;
 
 use anyhow::{Context, Result};
 use axum::{
-    Router,
     body::{Body, Bytes, HttpBody, to_bytes},
-    extract::{ConnectInfo, Extension, State},
     http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version, header},
 };
-use config::{Config, normalize_host};
+use config::{Config, canonical_header_key, normalize_strict_domain, parse_authority_host_port};
 use futures_util::StreamExt;
 use logging::Access;
 use reqwest::{Client, Url};
 use std::{
     collections::HashSet,
-    net::SocketAddr,
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
+    pin::pin,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
@@ -31,25 +31,51 @@ struct App {
     body_budget: Arc<tokio::sync::Semaphore>,
     auth_limits: Arc<playback_auth::Limits>,
     playback_auth: Option<playback_auth::Gate>,
+    tls_key: Option<Arc<rustls::sign::CertifiedKey>>,
 }
 
 struct Shared {
     current: RwLock<Arc<App>>,
     path: Option<PathBuf>,
     reload_lock: tokio::sync::Mutex<()>,
-    // Present only when the process started with an HTTPS listener.
-    certificates: Option<Arc<tls::Certificates>>,
 }
 
-/// The scheme of the listener that accepted a request.
-#[derive(Clone, Copy)]
-struct Scheme(&'static str);
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared").finish_non_exhaustive()
+    }
+}
 
-fn router(shared: Arc<Shared>, scheme: &'static str) -> Router {
-    Router::new()
-        .fallback(proxy)
-        .layer(Extension(Scheme(scheme)))
-        .with_state(shared)
+impl rustls::server::ResolvesServerCert for Shared {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let app = self.snapshot();
+        let key = app.tls_key.as_ref()?;
+        tls::select_cert(key, app.config.tls_allowed_hosts.as_deref(), client_hello)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ClientInfo {
+    addr: SocketAddr,
+    sni: Option<String>,
+}
+
+fn canonical_client_ip(ip: IpAddr) -> String {
+    ip.to_canonical().to_string()
+}
+
+fn http_version_str(version: Version) -> &'static str {
+    match version {
+        Version::HTTP_09 => "HTTP/0.9",
+        Version::HTTP_10 => "HTTP/1.0",
+        Version::HTTP_11 => "HTTP/1.1",
+        Version::HTTP_2 => "HTTP/2.0",
+        Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP/unknown",
+    }
 }
 
 impl Shared {
@@ -75,19 +101,17 @@ impl Shared {
             .tls_files()
             .map(|(certificate, private_key)| tls::load_key(certificate, private_key))
             .transpose()?;
-        // Fully construct the replacement before touching the active snapshot.
-        // In-flight requests keep their snapshot and the shared body budget.
+        // Fully construct the replacement (including renewed TLS credentials)
+        // before publishing a single atomic snapshot. In-flight requests keep
+        // their snapshot and the shared body budget.
         let next = Arc::new(build_app(
             config,
             previous.body_budget.clone(),
             previous.auth_limits.clone(),
+            key,
         )?);
         let routes = next.config.routes.len();
-        let tls = key.is_some();
-        if let (Some(certificates), Some(key)) = (&self.certificates, key) {
-            // Only new handshakes use the replacement; live streams continue.
-            certificates.replace(key);
-        }
+        let tls = next.tls_key.is_some();
         *self.current.write().expect("configuration lock poisoned") = next;
         tracing::info!(routes, tls, "configuration reloaded");
         Ok(())
@@ -95,15 +119,24 @@ impl Shared {
 }
 
 fn strip_hop_headers(headers: &mut HeaderMap) {
-    let nominated: Vec<String> = headers
+    let nominated: HashSet<String> = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
-        .map(|s| s.trim().to_owned())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(canonical_header_key)
         .collect();
-    for name in nominated {
-        headers.remove(name);
+    if !nominated.is_empty() {
+        let to_remove: Vec<_> = headers
+            .keys()
+            .filter(|k| nominated.contains(&canonical_header_key(k.as_str())))
+            .cloned()
+            .collect();
+        for name in to_remove {
+            headers.remove(&name);
+        }
     }
     for name in [
         "connection",
@@ -117,6 +150,29 @@ fn strip_hop_headers(headers: &mut HeaderMap) {
         "upgrade",
     ] {
         headers.remove(name);
+    }
+}
+
+fn coalesce_h2_cookies(headers: &mut HeaderMap) {
+    // RFC 9113 §8.2.3: concatenate split HTTP/2 Cookie header fields with "; "
+    // before forwarding so HTTP/1.1 upstreams observe one Cookie header.
+    let mut cookies = headers.get_all(header::COOKIE).iter();
+    let Some(first) = cookies.next() else {
+        return;
+    };
+    let Some(second) = cookies.next() else {
+        return;
+    };
+    let mut joined = Vec::with_capacity(first.len() + second.len() + 2);
+    joined.extend_from_slice(first.as_bytes());
+    joined.extend_from_slice(b"; ");
+    joined.extend_from_slice(second.as_bytes());
+    for extra in cookies {
+        joined.extend_from_slice(b"; ");
+        joined.extend_from_slice(extra.as_bytes());
+    }
+    if let Ok(value) = HeaderValue::from_bytes(&joined) {
+        headers.insert(header::COOKIE, value);
     }
 }
 
@@ -142,9 +198,9 @@ fn cross_origin_headers(headers: &HeaderMap) -> HeaderMap {
     safe
 }
 
-fn target_url(origin: &str, uri: &axum::http::Uri) -> Result<Url> {
+fn target_url(origin: &str, uri: &axum::http::Uri, version: Version) -> Result<Url> {
     anyhow::ensure!(
-        uri.path().starts_with('/') && uri.authority().is_none(),
+        uri.path().starts_with('/') && (version == Version::HTTP_2 || uri.authority().is_none()),
         "request target must use origin form"
     );
     // Concatenation keeps a client path beginning // from replacing the origin.
@@ -153,6 +209,159 @@ fn target_url(origin: &str, uri: &axum::http::Uri) -> Result<Url> {
         origin.trim_end_matches('/'),
         uri.path_and_query().map_or("/", |v| v.as_str())
     ))?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestRejection {
+    status: StatusCode,
+    reason: &'static str,
+}
+
+fn resolve_request_host(
+    version: Version,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    scheme: &'static str,
+    tls_sni: Option<&str>,
+    tls_allowed_hosts: Option<&[String]>,
+) -> std::result::Result<Option<String>, RequestRejection> {
+    if version == Version::HTTP_2 {
+        if uri.scheme_str() != Some(scheme) {
+            return Err(RequestRejection {
+                status: StatusCode::BAD_REQUEST,
+                reason: "invalid_scheme",
+            });
+        }
+        if !uri.path().starts_with('/') {
+            return Err(RequestRejection {
+                status: StatusCode::BAD_REQUEST,
+                reason: "invalid_target",
+            });
+        }
+    } else if uri.scheme().is_some() || uri.authority().is_some() || !uri.path().starts_with('/') {
+        return Err(RequestRejection {
+            status: StatusCode::BAD_REQUEST,
+            reason: "invalid_target",
+        });
+    }
+
+    let strict_tls = scheme == "https" && tls_allowed_hosts.is_some();
+    let mut host_values = headers.get_all(header::HOST).iter();
+    let header_host = match (host_values.next(), host_values.next()) {
+        (_, Some(_)) => {
+            return Err(RequestRejection {
+                status: StatusCode::BAD_REQUEST,
+                reason: "duplicate_host",
+            });
+        }
+        (Some(raw), None) => {
+            let parsed = raw.to_str().ok().and_then(parse_authority_host_port);
+            if parsed.is_none() && (strict_tls || version == Version::HTTP_2) {
+                return Err(RequestRejection {
+                    status: StatusCode::BAD_REQUEST,
+                    reason: "invalid_host",
+                });
+            }
+            parsed
+        }
+        (None, None) => None,
+    };
+
+    let authority_host = if version == Version::HTTP_2 {
+        match uri.authority() {
+            Some(authority) => Some(parse_authority_host_port(authority.as_str()).ok_or(
+                RequestRejection {
+                    status: StatusCode::BAD_REQUEST,
+                    reason: "invalid_authority",
+                },
+            )?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    if let (Some((auth_host, auth_port)), Some((hdr_host, hdr_port))) =
+        (&authority_host, &header_host)
+    {
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        if auth_host != hdr_host
+            || auth_port.unwrap_or(default_port) != hdr_port.unwrap_or(default_port)
+        {
+            return Err(RequestRejection {
+                status: StatusCode::BAD_REQUEST,
+                reason: "conflicting_host_authority",
+            });
+        }
+    }
+
+    let effective_host = authority_host.or(header_host).map(|(host, _)| host);
+
+    if let Some(allowed) = tls_allowed_hosts
+        && scheme == "https"
+    {
+        let sni = tls_sni
+            .ok_or(RequestRejection {
+                status: StatusCode::MISDIRECTED_REQUEST,
+                reason: "missing_sni",
+            })
+            .and_then(|raw| {
+                normalize_strict_domain(raw).ok_or(RequestRejection {
+                    status: StatusCode::MISDIRECTED_REQUEST,
+                    reason: "invalid_sni",
+                })
+            })?;
+        if allowed.binary_search(&sni).is_err() {
+            return Err(RequestRejection {
+                status: StatusCode::MISDIRECTED_REQUEST,
+                reason: "sni_not_allowed",
+            });
+        }
+        let host = effective_host.ok_or(RequestRejection {
+            status: StatusCode::BAD_REQUEST,
+            reason: "missing_host",
+        })?;
+        let domain = normalize_strict_domain(&host).ok_or(RequestRejection {
+            status: StatusCode::MISDIRECTED_REQUEST,
+            reason: "host_sni_mismatch",
+        })?;
+        if domain != sni {
+            return Err(RequestRejection {
+                status: StatusCode::MISDIRECTED_REQUEST,
+                reason: "host_sni_mismatch",
+            });
+        }
+        return Ok(Some(domain));
+    }
+
+    Ok(effective_host)
+}
+
+fn strip_inbound_headers(headers: &mut HeaderMap, config: &Config) {
+    strip_hop_headers(headers);
+    for name in [
+        "host",
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
+        "content-length",
+    ] {
+        headers.remove(name);
+    }
+    if config.client_ip_header.is_some() || !config.strip_request_headers.is_empty() {
+        let to_remove: Vec<_> = headers
+            .keys()
+            .filter(|name| config.should_strip_inbound_header(name.as_str()))
+            .cloned()
+            .collect();
+        for name in to_remove {
+            headers.remove(&name);
+        }
+    }
 }
 
 fn connection_upgrade(headers: &HeaderMap) -> bool {
@@ -178,8 +387,14 @@ fn failure(status: StatusCode, access: &mut Access) -> Response<Body> {
         .unwrap()
 }
 
+fn reject_request(rejection: RequestRejection, access: &mut Access) -> Response<Body> {
+    access.reject_reason = rejection.reason;
+    failure(rejection.status, access)
+}
+
 fn gate_failure(denial: playback_auth::Denial, access: &mut Access) -> Response<Body> {
     access.gate = denial.kind;
+    access.reject_reason = "gate_denied";
     let mut response = failure(denial.status, access);
     response
         .headers_mut()
@@ -187,13 +402,20 @@ fn gate_failure(denial: playback_auth::Denial, access: &mut Access) -> Response<
     response
 }
 
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn proxy(
-    State(shared): State<Arc<Shared>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Extension(Scheme(scheme)): Extension<Scheme>,
+    shared: Arc<Shared>,
+    client: ClientInfo,
+    scheme: &'static str,
+    drain: tokio::sync::mpsc::Sender<()>,
     mut request: Request<Body>,
 ) -> Response<Body> {
     let app = shared.snapshot();
+    let client_ip = canonical_client_ip(client.addr.ip());
+    let log_client_ip =
+        app.config.client_ip_header.is_some() || app.config.tls_allowed_hosts.is_some();
+    let version = request.version();
     let path = request.uri().path().to_ascii_lowercase();
     let websocket = request
         .headers()
@@ -201,7 +423,9 @@ async fn proxy(
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
     let mut access = Access {
         id: uuid::Uuid::new_v4().to_string(),
+        client_ip: log_client_ip.then(|| client_ip.clone()),
         scheme,
+        http_version: http_version_str(version),
         method: request.method().to_string(),
         route: if websocket {
             "websocket"
@@ -219,25 +443,58 @@ async fn proxy(
         bytes: 0,
         complete: false,
         gate: "off",
+        client_ip_forwarded: false,
+        client_ip_forwarded_hops: 0,
+        reject_reason: "none",
     };
-    if request.method() == Method::CONNECT || request.uri().scheme().is_some() {
-        return failure(StatusCode::BAD_REQUEST, &mut access);
+    if request.method() == Method::CONNECT {
+        return reject_request(
+            RequestRejection {
+                status: StatusCode::BAD_REQUEST,
+                reason: "connect_not_allowed",
+            },
+            &mut access,
+        );
     }
-    if websocket && (request.method() != Method::GET || !connection_upgrade(request.headers())) {
-        return failure(StatusCode::BAD_REQUEST, &mut access);
+    if websocket
+        && (version == Version::HTTP_2
+            || request.method() != Method::GET
+            || !connection_upgrade(request.headers()))
+    {
+        return reject_request(
+            RequestRejection {
+                status: StatusCode::BAD_REQUEST,
+                reason: "invalid_upgrade",
+            },
+            &mut access,
+        );
     }
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .and_then(normalize_host);
+    let host = match resolve_request_host(
+        version,
+        request.uri(),
+        request.headers(),
+        scheme,
+        client.sni.as_deref(),
+        app.config.tls_allowed_hosts.as_deref(),
+    ) {
+        Ok(host) => host,
+        Err(rejection) => return reject_request(rejection, &mut access),
+    };
     let origin = host
         .as_ref()
         .and_then(|h| app.config.routes.get(h))
         .unwrap_or(&app.config.default_upstream);
-    let mut url = match target_url(origin, request.uri()) {
+    let mut url = match target_url(origin, request.uri(), version) {
         Ok(url) => url,
-        Err(_) => return failure(StatusCode::BAD_REQUEST, &mut access),
+        Err(_) => {
+            return reject_request(
+                RequestRejection {
+                    status: StatusCode::BAD_REQUEST,
+                    reason: "invalid_target",
+                },
+                &mut access,
+            );
+        }
     };
     let initial_origin = url.origin();
     let upgrade = if websocket {
@@ -261,24 +518,19 @@ async fn proxy(
             _ => (),
         }
     }
-    strip_hop_headers(&mut headers);
-    for name in [
-        "host",
-        "forwarded",
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "x-real-ip",
-        "cf-connecting-ip",
-        "true-client-ip",
-        "content-length",
-    ] {
-        headers.remove(name);
+    strip_inbound_headers(&mut headers, &app.config);
+    if version == Version::HTTP_2 {
+        coalesce_h2_cookies(&mut headers);
     }
-    headers.insert(
-        "x-forwarded-for",
-        HeaderValue::from_str(&peer.ip().to_string()).unwrap(),
-    );
+    // Preserve legacy X-Forwarded-For only when strict client_ip_header is off;
+    // when client_ip_header is configured, real client IP is emitted exclusively
+    // via that header and only to explicitly authorized hops.
+    if app.config.client_ip_header.is_none() {
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_str(&client_ip).unwrap(),
+        );
+    }
     headers.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
     if let Some(host) = host.as_ref().and_then(|h| HeaderValue::from_str(h).ok()) {
         headers.insert("x-forwarded-host", host);
@@ -329,6 +581,20 @@ async fn proxy(
         // A POST can legitimately redirect to a GET of the same URL.
         if !visited.insert((method.clone(), url.as_str().to_owned())) {
             return failure(StatusCode::BAD_GATEWAY, &mut access);
+        }
+        // Rebuild the optional canonical client IP header per hop strictly for
+        // explicitly authorized destinations; strip it for all other targets.
+        let mut hop_client_ip_forwarded = false;
+        if let Some(header_name) = app.config.client_ip_header_name() {
+            headers.remove(&header_name);
+            if app.config.should_forward_client_ip(&url) {
+                headers.insert(header_name, HeaderValue::from_str(&client_ip).unwrap());
+                hop_client_ip_forwarded = true;
+            }
+        }
+        access.client_ip_forwarded = hop_client_ip_forwarded;
+        if hop_client_ip_forwarded {
+            access.client_ip_forwarded_hops += 1;
         }
         let mut outbound = app
             .client
@@ -429,7 +695,13 @@ async fn proxy(
                     headers = cross_origin_headers(&headers);
                 }
                 access.redirects += 1;
-                tracing::info!(request_id=%access.id, hop=access.redirects, status=status.as_u16(), upstream_host=next.host_str().unwrap_or(""), "following upstream redirect");
+                tracing::info!(
+                    request_id=%access.id,
+                    hop=access.redirects,
+                    status=status.as_u16(),
+                    next_hop_client_ip_eligible=app.config.should_forward_client_ip(&next),
+                    "following upstream redirect"
+                );
                 url = next;
                 continue;
             }
@@ -464,6 +736,7 @@ async fn proxy(
             response_headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
             response_headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
             tokio::spawn(async move {
+                let _drain = drain;
                 let mut access = access;
                 if let (Ok(incoming), Ok(mut outgoing)) = tokio::join!(incoming, upstream.upgrade())
                 {
@@ -518,6 +791,7 @@ fn build_app(
     config: Config,
     body_budget: Arc<tokio::sync::Semaphore>,
     auth_limits: Arc<playback_auth::Limits>,
+    tls_key: Option<Arc<rustls::sign::CertifiedKey>>,
 ) -> Result<App> {
     tls::ensure_crypto_provider();
     let mut builder = Client::builder()
@@ -541,6 +815,7 @@ fn build_app(
         body_budget,
         auth_limits,
         playback_auth,
+        tls_key,
     })
 }
 
@@ -573,19 +848,21 @@ async fn main() -> Result<()> {
     );
     let config = Config::load(path.as_deref())?;
     // A configured certificate pair must load before the file counts as valid.
-    let certificates = config
+    let tls_key = config
         .tls_files()
-        .map(|(certificate, private_key)| {
-            tls::load_key(certificate, private_key).map(|key| Arc::new(tls::Certificates::new(key)))
-        })
+        .map(|(certificate, private_key)| tls::load_key(certificate, private_key))
         .transpose()?;
     if command == ["--check-config-json"] {
         println!(
             "{}",
             serde_json::json!({
                 "valid": true,
+                "http_enabled": config.listen.is_some(),
                 "playback_auth_enabled": config.playback_auth_endpoint()?.is_some(),
-                "tls_enabled": certificates.is_some(),
+                "tls_enabled": tls_key.is_some(),
+                "tls_strict_hosts_enabled": config.tls_allowed_hosts.is_some(),
+                "tls_http2_enabled": config.tls_http2,
+                "client_ip_forwarding_enabled": config.client_ip_header.is_some(),
             })
         );
         return Ok(());
@@ -595,18 +872,17 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let _logs = logging::init(&config.log_directory, config.log_retention_days)?;
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let tls_listener = match config.tls_listen.zip(certificates.clone()) {
-        Some((address, certificates)) => Some(tls::TlsListener::new(
-            tokio::net::TcpListener::bind(address).await?,
-            tls::server_config(certificates),
-            tls::HANDSHAKE_TIMEOUT,
-            tls::MAX_HANDSHAKES,
-        )?),
+    let listener = match config.listen {
+        Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
+        None => None,
+    };
+    let tls_tcp = match config.tls_listen {
+        Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
     };
     let socket = config.control_socket.clone();
-    let tls_listen = config.tls_listen;
+    let tls_http2 = config.tls_http2;
+    let listen_addr = listener.as_ref().map(|l| l.local_addr()).transpose()?;
     let body_budget = Arc::new(tokio::sync::Semaphore::new(
         config.max_buffered_request_bytes as usize,
     ));
@@ -615,14 +891,25 @@ async fn main() -> Result<()> {
             config,
             body_budget,
             playback_auth::Limits::new(),
+            tls_key,
         )?)),
         path,
         reload_lock: tokio::sync::Mutex::new(()),
-        certificates,
     });
+    let tls_listener = tls_tcp
+        .map(|tcp| {
+            tls::TlsListener::new(
+                tcp,
+                tls::server_config(shared.clone(), tls_http2),
+                tls::HANDSHAKE_TIMEOUT,
+                tls::MAX_HANDSHAKES,
+            )
+        })
+        .transpose()?;
+    let tls_listen = tls_listener.as_ref().map(|l| l.local_addr());
     let _control = control::start(&socket, shared.clone()).await?;
     tracing::info!(
-        listen=%listener.local_addr()?,
+        listen=?listen_addr,
         tls_listen=?tls_listen,
         version=env!("CARGO_PKG_VERSION"),
         "proxy started"
@@ -636,51 +923,191 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Serve HTTP and, when configured, HTTPS until `shutdown` completes; both
-/// listeners then drain their connections gracefully.
+fn spawn_connection<I>(
+    io: I,
+    shared: Arc<Shared>,
+    client: ClientInfo,
+    scheme: &'static str,
+    use_http2: bool,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+    drain: tokio::sync::mpsc::Sender<()>,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service_drain = drain.clone();
+    let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+        let shared = shared.clone();
+        let client = client.clone();
+        let drain = service_drain.clone();
+        async move {
+            Ok::<_, Infallible>(proxy(shared, client, scheme, drain, req.map(Body::new)).await)
+        }
+    });
+    let io = hyper_util::rt::TokioIo::new(io);
+    tokio::spawn(async move {
+        let _drain = drain;
+        if use_http2 {
+            // Do not enable HTTP/2 extended CONNECT; proxy rejects all CONNECT.
+            let builder =
+                hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+            let mut conn = pin!(builder.serve_connection(io, service));
+            loop {
+                tokio::select! {
+                    _ = conn.as_mut() => break,
+                    changed = stopped.changed() => {
+                        if changed.is_err() || *stopped.borrow() {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut conn = pin!(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, service)
+                    .with_upgrades()
+            );
+            loop {
+                tokio::select! {
+                    _ = conn.as_mut() => break,
+                    changed = stopped.changed() => {
+                        if changed.is_err() || *stopped.borrow() {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Serve configured HTTP (strictly HTTP/1.1) and/or HTTPS (ALPN-bound HTTP/2 or
+/// HTTP/1.1) listeners until `shutdown` completes; active connections drain gracefully.
 async fn serve(
     shared: Arc<Shared>,
-    listener: tokio::net::TcpListener,
+    listener: Option<tokio::net::TcpListener>,
     tls_listener: Option<tls::TlsListener>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    use axum::serve::ListenerExt;
+    serve_with_drain_timeout(
+        shared,
+        listener,
+        tls_listener,
+        shutdown,
+        SHUTDOWN_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
+async fn serve_with_drain_timeout(
+    shared: Arc<Shared>,
+    listener: Option<tokio::net::TcpListener>,
+    tls_listener: Option<tls::TlsListener>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    drain_timeout: Duration,
+) -> std::io::Result<()> {
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let wait = move || {
-        let mut stopped = stopped.clone();
-        async move {
-            let _ = stopped.wait_for(|stop| *stop).await;
+    let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel::<()>(1);
+
+    let http_shared = shared.clone();
+    let mut http_stopped = stopped.clone();
+    let http_drain = drain_tx.clone();
+    let http = async move {
+        let Some(listener) = listener else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, addr)) => {
+                            let _ = stream.set_nodelay(true);
+                            spawn_connection(
+                                stream,
+                                http_shared.clone(),
+                                ClientInfo { addr, sni: None },
+                                "http",
+                                false,
+                                http_stopped.clone(),
+                                http_drain.clone(),
+                            );
+                        }
+                        Err(error) if tls::connection_error(&error) => continue,
+                        Err(_) => {
+                            tracing::error!("HTTP listener accept failed");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+                changed = http_stopped.changed() => {
+                    if changed.is_err() || *http_stopped.borrow() {
+                        break;
+                    }
+                }
+            }
         }
     };
-    let http = axum::serve(
-        listener,
-        router(shared.clone(), "http").into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(wait());
-    let https = async {
-        let Some(tls_listener) = tls_listener else {
-            return Ok(());
+
+    let mut https_stopped = stopped.clone();
+    let https_drain = drain_tx.clone();
+    let https = async move {
+        let Some(mut tls_listener) = tls_listener else {
+            return;
         };
-        // TapIo provides axum's ConnectInfo<SocketAddr> for a custom listener.
-        axum::serve(
-            tls_listener.tap_io(|_| ()),
-            router(shared, "https").into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(wait())
-        .await
+        loop {
+            tokio::select! {
+                (stream, addr) = tls_listener.accept() => {
+                    let _ = stream.get_ref().0.set_nodelay(true);
+                    let sni = stream
+                        .get_ref()
+                        .1
+                        .server_name()
+                        .map(|name| name.to_ascii_lowercase());
+                    let use_http2 = stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
+                    spawn_connection(
+                        stream,
+                        shared.clone(),
+                        ClientInfo { addr, sni },
+                        "https",
+                        use_http2,
+                        https_stopped.clone(),
+                        https_drain.clone(),
+                    );
+                }
+                changed = https_stopped.changed() => {
+                    if changed.is_err() || *https_stopped.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
     };
+
     let signal = async move {
         shutdown.await;
         let _ = stop.send(true);
-        Ok(())
     };
-    tokio::try_join!(std::future::IntoFuture::into_future(http), https, signal).map(|_| ())
+
+    tokio::join!(http, https, signal);
+    drop(drain_tx);
+    if tokio::time::timeout(drain_timeout, drain_rx.recv())
+        .await
+        .is_err()
+    {
+        tracing::warn!("shutdown drain deadline reached; closing remaining connections");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{
+        Router,
         extract::OriginalUri,
         http::Uri,
         routing::{any, get, post},
@@ -693,7 +1120,7 @@ mod tests {
 
     fn test_config(default_upstream: String) -> Config {
         Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
+            listen: Some("127.0.0.1:0".parse().unwrap()),
             default_upstream,
             allow_private_upstreams: true,
             connect_timeout_seconds: 2,
@@ -726,24 +1153,19 @@ mod tests {
     ) -> (SocketAddr, Arc<Shared>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        config.listen = addr;
+        config.listen = Some(addr);
         let body_budget = Arc::new(tokio::sync::Semaphore::new(
             config.max_buffered_request_bytes as usize,
         ));
-        let app = build_app(config, body_budget, playback_auth::Limits::new()).unwrap();
+        let app = build_app(config, body_budget, playback_auth::Limits::new(), None).unwrap();
         let shared = Arc::new(Shared {
             current: RwLock::new(Arc::new(app)),
             path,
             reload_lock: tokio::sync::Mutex::new(()),
-            certificates: None,
         });
-        let router = router(shared.clone(), "http");
+        let shared_server = shared.clone();
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await;
+            let _ = serve(shared_server, Some(listener), None, std::future::pending()).await;
         });
         (addr, shared, handle)
     }
@@ -803,17 +1225,38 @@ mod tests {
         assert!(filtered.get("x-emby-token").is_none());
         assert!(filtered.get("cookie").is_none());
 
-        assert!(target_url("https://origin.example.com", &Uri::from_static("*")).is_err());
         assert!(
             target_url(
                 "https://origin.example.com",
-                &"http://example.com/path".parse::<Uri>().unwrap()
+                &Uri::from_static("*"),
+                Version::HTTP_11
             )
             .is_err()
+        );
+        assert!(
+            target_url(
+                "https://origin.example.com",
+                &"http://example.com/path".parse::<Uri>().unwrap(),
+                Version::HTTP_11
+            )
+            .is_err()
+        );
+        let h2_joined = target_url(
+            "https://origin.example.com",
+            &"https://edge.example.com/Videos/1/stream?sig=a%2Bb"
+                .parse::<Uri>()
+                .unwrap(),
+            Version::HTTP_2,
+        )
+        .unwrap();
+        assert_eq!(
+            h2_joined.as_str(),
+            "https://origin.example.com/Videos/1/stream?sig=a%2Bb"
         );
         let joined = target_url(
             "https://origin.example.com/",
             &"//cdn.example.net/v?sig=a%2Bb".parse::<Uri>().unwrap(),
+            Version::HTTP_11,
         )
         .unwrap();
         assert_eq!(
@@ -823,7 +1266,9 @@ mod tests {
 
         let mut access = Access {
             id: "req-1".into(),
+            client_ip: Some("198.51.100.1".into()),
             scheme: "http",
+            http_version: "HTTP/1.1",
             method: "GET".into(),
             route: "api",
             started: Instant::now(),
@@ -832,6 +1277,9 @@ mod tests {
             bytes: 0,
             complete: false,
             gate: "off",
+            client_ip_forwarded: false,
+            client_ip_forwarded_hops: 0,
+            reject_reason: "none",
         };
         let denied = gate_failure(playback_auth::Denial::conflict(), &mut access);
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -846,15 +1294,15 @@ mod tests {
         let mut public_cfg = test_config("https://origin.example.com".into());
         public_cfg.allow_private_upstreams = false;
         let budget = Arc::new(tokio::sync::Semaphore::new(1024));
-        let app = build_app(public_cfg, budget, playback_auth::Limits::new()).unwrap();
+        let app = build_app(public_cfg, budget, playback_auth::Limits::new(), None).unwrap();
         let no_file_shared = Shared {
             current: RwLock::new(Arc::new(app)),
             path: None,
             reload_lock: tokio::sync::Mutex::new(()),
-            certificates: None,
         };
         let err = no_file_shared.reload().await.unwrap_err();
         assert!(format!("{err:#}").contains("service has no configuration file"));
+        assert!(format!("{no_file_shared:?}").contains("Shared"));
     }
 
     #[tokio::test]
@@ -1798,23 +2246,20 @@ mod tests {
         write(&first.certificate, &first.private_key);
         let config = Config::load(Some(&config_path)).unwrap();
         let (certificate, private_key) = config.tls_files().unwrap();
-        let certificates = Arc::new(tls::Certificates::new(
-            tls::load_key(certificate, private_key).unwrap(),
-        ));
+        let tls_key = Some(tls::load_key(certificate, private_key).unwrap());
         let budget = Arc::new(tokio::sync::Semaphore::new(
             config.max_buffered_request_bytes as usize,
         ));
         let shared = Arc::new(Shared {
             current: RwLock::new(Arc::new(
-                build_app(config, budget, playback_auth::Limits::new()).unwrap(),
+                build_app(config, budget, playback_auth::Limits::new(), tls_key).unwrap(),
             )),
             path: Some(config_path.clone()),
             reload_lock: tokio::sync::Mutex::new(()),
-            certificates: Some(certificates.clone()),
         });
         let tls_listener = tls::TlsListener::new(
             https,
-            tls::server_config(certificates),
+            tls::server_config(shared.clone(), false),
             Duration::from_secs(5),
             tls::MAX_HANDSHAKES,
         )
@@ -1822,7 +2267,7 @@ mod tests {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve(
             shared.clone(),
-            http,
+            Some(http),
             Some(tls_listener),
             async move {
                 let _ = stopped.await;
@@ -1883,6 +2328,979 @@ mod tests {
 
         // Without TLS, serve runs the HTTP listener alone and stops on request.
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        serve(shared, http, None, async {}).await.unwrap();
+        serve(shared, Some(http), None, async {}).await.unwrap();
+    }
+
+    #[test]
+    fn canonical_ip_http_version_and_strict_host_authority_sni_validation() {
+        assert_eq!(
+            canonical_client_ip("203.0.113.10".parse().unwrap()),
+            "203.0.113.10"
+        );
+        assert_eq!(
+            canonical_client_ip("::ffff:203.0.113.10".parse().unwrap()),
+            "203.0.113.10"
+        );
+        assert_eq!(
+            canonical_client_ip("2001:0db8:0000:0000::1".parse().unwrap()),
+            "2001:db8::1"
+        );
+        assert_eq!(http_version_str(Version::HTTP_09), "HTTP/0.9");
+        assert_eq!(http_version_str(Version::HTTP_10), "HTTP/1.0");
+        assert_eq!(http_version_str(Version::HTTP_11), "HTTP/1.1");
+        assert_eq!(http_version_str(Version::HTTP_2), "HTTP/2.0");
+        assert_eq!(http_version_str(Version::HTTP_3), "HTTP/3.0");
+
+        let allowed = vec!["alt.example.com".to_owned(), "edge.example.com".to_owned()];
+        let ok_uri: Uri = "/System/Info".parse().unwrap();
+        let h2_uri: Uri = "https://EDGE.EXAMPLE.COM.:443/System/Info".parse().unwrap();
+        let h2_alt_port: Uri = "https://edge.example.com:8443/System/Info".parse().unwrap();
+
+        // Valid HTTP/1.1 strict match.
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::HOST,
+            HeaderValue::from_static("EDGE.EXAMPLE.COM:443"),
+        );
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_11,
+                &ok_uri,
+                &h,
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            ),
+            Ok(Some("edge.example.com".to_owned()))
+        );
+
+        // Valid HTTP/2 with :authority only, with matching Host, and with matching non-default port.
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_2,
+                &h2_uri,
+                &HeaderMap::new(),
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            ),
+            Ok(Some("edge.example.com".to_owned()))
+        );
+        let mut matching_host = HeaderMap::new();
+        matching_host.insert(header::HOST, HeaderValue::from_static("edge.example.com"));
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_2,
+                &h2_uri,
+                &matching_host,
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            ),
+            Ok(Some("edge.example.com".to_owned()))
+        );
+        let mut alt_port_host = HeaderMap::new();
+        alt_port_host.insert(
+            header::HOST,
+            HeaderValue::from_static("edge.example.com:8443"),
+        );
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_2,
+                &h2_alt_port,
+                &alt_port_host,
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            ),
+            Ok(Some("edge.example.com".to_owned()))
+        );
+
+        // HTTP/2 rejections: wrong :scheme, non-origin :path, invalid :authority, conflicting Host/:authority.
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_2,
+                &"http://edge.example.com/a".parse().unwrap(),
+                &HeaderMap::new(),
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "invalid_scheme"
+        );
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_2,
+                &Uri::builder()
+                    .scheme("https")
+                    .authority("edge.example.com")
+                    .path_and_query("*")
+                    .build()
+                    .unwrap(),
+                &HeaderMap::new(),
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "invalid_target"
+        );
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_2,
+                &"https://user@edge.example.com/a".parse().unwrap(),
+                &HeaderMap::new(),
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "invalid_authority"
+        );
+        let mut conflict_host = HeaderMap::new();
+        conflict_host.insert(header::HOST, HeaderValue::from_static("alt.example.com"));
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_2,
+                &h2_uri,
+                &conflict_host,
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "conflicting_host_authority"
+        );
+        // Port conflict between :authority (:8443) and Host (default :443).
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_2,
+                &h2_alt_port,
+                &matching_host,
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "conflicting_host_authority"
+        );
+
+        // Duplicate Host, missing Host, invalid Host.
+        let mut dup_host = HeaderMap::new();
+        dup_host.append(header::HOST, HeaderValue::from_static("edge.example.com"));
+        dup_host.append(header::HOST, HeaderValue::from_static("edge.example.com"));
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_11,
+                &ok_uri,
+                &dup_host,
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "duplicate_host"
+        );
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_11,
+                &ok_uri,
+                &HeaderMap::new(),
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "missing_host"
+        );
+        let mut bad_host = HeaderMap::new();
+        bad_host.insert(header::HOST, HeaderValue::from_static("bad..host"));
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_11,
+                &ok_uri,
+                &bad_host,
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "invalid_host"
+        );
+        // Leading '+' port syntax is rejected on both HTTP/1.1 Host and HTTP/2 :authority.
+        let mut plus_port = HeaderMap::new();
+        plus_port.insert(
+            header::HOST,
+            HeaderValue::from_static("edge.example.com:+443"),
+        );
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_11,
+                &ok_uri,
+                &plus_port,
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "invalid_host"
+        );
+        assert_eq!(
+            resolve_request_host(
+                Version::HTTP_2,
+                &"https://edge.example.com:+443/a".parse().unwrap(),
+                &HeaderMap::new(),
+                "https",
+                Some("edge.example.com"),
+                Some(&allowed),
+            )
+            .unwrap_err()
+            .reason,
+            "invalid_authority"
+        );
+
+        // Strict SNI failures: missing SNI, invalid SNI (IP), SNI not allowed, Host != SNI, IP Host.
+        for (sni, req_host, expected_reason) in [
+            (None, "edge.example.com", "missing_sni"),
+            (Some("198.51.100.1"), "edge.example.com", "invalid_sni"),
+            (
+                Some("unknown.example.com"),
+                "unknown.example.com",
+                "sni_not_allowed",
+            ),
+            (
+                Some("edge.example.com"),
+                "alt.example.com",
+                "host_sni_mismatch",
+            ),
+            (
+                Some("edge.example.com"),
+                "198.51.100.1",
+                "host_sni_mismatch",
+            ),
+        ] {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(header::HOST, HeaderValue::from_str(req_host).unwrap());
+            let rej = resolve_request_host(
+                Version::HTTP_11,
+                &ok_uri,
+                &hdrs,
+                "https",
+                sni,
+                Some(&allowed),
+            )
+            .unwrap_err();
+            assert_eq!(rej.status, StatusCode::MISDIRECTED_REQUEST);
+            assert_eq!(rej.reason, expected_reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn https_only_strict_tls_http2_and_client_ip_forwarding_end_to_end() {
+        // Authorized media backend (different port => cross-origin from primary origin).
+        let media_router = Router::new().route(
+            "/media",
+            any(|headers: HeaderMap| async move {
+                let payload = serde_json::json!({
+                    "client_ip": headers.get("x-client-ip").and_then(|v| v.to_str().ok()),
+                    "client_ip_count": headers.get_all("x-client-ip").iter().count(),
+                    "has_token": headers.contains_key("x-emby-token"),
+                    "has_auth": headers.contains_key("authorization"),
+                    "has_origin_auth": headers.contains_key("x-origin-auth"),
+                    "has_origin_auth_us": headers.contains_key("x_origin_auth"),
+                    "has_client_proxy": headers.contains_key("x-client-proxy"),
+                    "has_xff": headers.contains_key("x-forwarded-for"),
+                    "range": headers.get("range").and_then(|v| v.to_str().ok()),
+                });
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::SET_COOKIE, "media_cookie=1")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap()
+            }),
+        );
+        let (media_addr, _mh) = spawn_axum(media_router).await;
+        let media_port = media_addr.port();
+
+        let origin_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let origin_router = Router::new()
+            .route(
+                "/echo",
+                any({
+                    let origin_hits = origin_hits.clone();
+                    move |headers: HeaderMap| {
+                        let origin_hits = origin_hits.clone();
+                        async move {
+                            origin_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let payload = serde_json::json!({
+                                "client_ip": headers.get("x-client-ip").and_then(|v| v.to_str().ok()),
+                                "client_ip_count": headers.get_all("x-client-ip").iter().count(),
+                                "has_xff": headers.contains_key("x-forwarded-for"),
+                                "has_client_ip_us": headers.contains_key("x_client_ip"),
+                                "has_origin_auth": headers.contains_key("x-origin-auth"),
+                                "has_origin_auth_us": headers.contains_key("x_origin_auth"),
+                                "has_client_proxy": headers.contains_key("x-client-proxy"),
+                                "has_client_proxy_us": headers.contains_key("x_client_proxy"),
+                                "has_xf_server": headers.contains_key("x-forwarded-server"),
+                                "has_cf_v6": headers.contains_key("cf-connecting-ipv6"),
+                                "has_cluster_ip": headers.contains_key("x-cluster-client-ip"),
+                                "has_custom_hop_us": headers.contains_key("x_custom_hop"),
+                                "has_proxy_auth_us": headers.contains_key("proxy_authorization"),
+                                "has_proxy_conn_us": headers.contains_key("proxy_connection"),
+                                "has_keep_alive_us": headers.contains_key("keep_alive"),
+                                "has_te_us": headers.contains_key("transfer_encoding"),
+                                "has_cl_us": headers.contains_key("content_length"),
+                                "cookie": headers.get("cookie").and_then(|v| v.to_str().ok()),
+                                "cookie_count": headers.get_all("cookie").iter().count(),
+                                "xfp": headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()),
+                                "xfh": headers.get("x-forwarded-host").and_then(|v| v.to_str().ok()),
+                                "token": headers.get("x-emby-token").and_then(|v| v.to_str().ok()),
+                            });
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::from(payload.to_string()))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route("/no-content", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/not-modified", get(|| async { StatusCode::NOT_MODIFIED }))
+            .route(
+                "/range-bad",
+                get(|| async { StatusCode::RANGE_NOT_SATISFIABLE }),
+            )
+            .route(
+                "/slow-h2",
+                get(|| async {
+                    let stream = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(Bytes::from_static(b"part1-"));
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        yield Ok(Bytes::from_static(b"part2"));
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            )
+            .route("/Videos/42/stream", get(|| async { "h2-stream-ok" }))
+            .route(
+                "/upload",
+                post(|body: Bytes| async move { format!("len={}", body.len()) }),
+            )
+            .route(
+                "/to-media",
+                get(move || async move {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(
+                            header::LOCATION,
+                            format!("http://localhost:{media_port}/media?sig=abc"),
+                        )
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/to-unauth",
+                get(move || async move {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(
+                            header::LOCATION,
+                            format!("http://127.0.0.1:{media_port}/media?sig=abc"),
+                        )
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/to-external",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(header::LOCATION, "https://cdn.example.net/video?sig=a%2Bb")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            );
+        let (origin_addr, _oh) = spawn_axum(origin_router).await;
+
+        let auth_router = Router::new().route(
+            "/check",
+            post(|headers: HeaderMap| async move {
+                let token = headers
+                    .get("x-emby-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let status = if token == "h2-allow" {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                Response::builder()
+                    .status(status)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        );
+        let (auth_addr, _ah) = spawn_axum(auth_router).await;
+
+        let cert = tls::tests::pair(&["edge.example.com", "alt.example.com"]);
+        let https = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_addr = https.local_addr().unwrap();
+        let config_path = cert.dir.join("proxy.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "listen = \"\"\n\
+                 tls_listen = \"{https_addr}\"\n\
+                 tls_certificate = \"{}\"\n\
+                 tls_private_key = \"{}\"\n\
+                 tls_allowed_hosts = [\"edge.example.com\"]\n\
+                 tls_http2 = true\n\
+                 default_upstream = \"http://localhost:{}\"\n\
+                 playback_auth_url = \"http://{auth_addr}/check\"\n\
+                 redirect_follow_domains = [\"localhost\"]\n\
+                 client_ip_header = \"X-Client-IP\"\n\
+                 client_ip_forward_hosts = [\"localhost\"]\n\
+                 strip_request_headers = [\"X-Origin-Auth\", \"X-Client-Proxy\"]\n\
+                 max_request_body_bytes = 64\n\
+                 max_buffered_request_bytes = 64\n\
+                 allow_private_upstreams = true\n",
+                cert.certificate.display(),
+                cert.private_key.display(),
+                origin_addr.port(),
+            ),
+        )
+        .unwrap();
+        let config = Config::load(Some(&config_path)).unwrap();
+        let (certificate, private_key) = config.tls_files().unwrap();
+        let tls_key = Some(tls::load_key(certificate, private_key).unwrap());
+        let budget = Arc::new(tokio::sync::Semaphore::new(
+            config.max_buffered_request_bytes as usize,
+        ));
+        let tls_http2 = config.tls_http2;
+        let shared = Arc::new(Shared {
+            current: RwLock::new(Arc::new(
+                build_app(config, budget, playback_auth::Limits::new(), tls_key).unwrap(),
+            )),
+            path: Some(config_path.clone()),
+            reload_lock: tokio::sync::Mutex::new(()),
+        });
+        let tls_listener = tls::TlsListener::new(
+            https,
+            tls::server_config(shared.clone(), tls_http2),
+            Duration::from_secs(5),
+            tls::MAX_HANDSHAKES,
+        )
+        .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        // Serve HTTPS only (listener = None).
+        let server = tokio::spawn(serve(
+            shared.clone(),
+            None,
+            Some(tls_listener),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+
+        // HTTP/2 client (reqwest negotiates h2 via ALPN).
+        let h2_client = tls::tests::https_client(&cert, "edge.example.com", https_addr);
+        let resp = h2_client
+            .get("https://edge.example.com/echo")
+            .header("x-client-ip", "198.51.100.1")
+            .header("x_client_ip", "198.51.100.2")
+            .header("x-origin-auth", "forged-auth")
+            .header("x_origin_auth", "forged-auth-2")
+            .header("x-client-proxy", "forged-proxy")
+            .header("x_client_proxy", "forged-proxy-2")
+            .header("x-forwarded-server", "forged-srv")
+            .header("cf-connecting-ipv6", "2001:db8::9")
+            .header("x-cluster-client-ip", "198.51.100.9")
+            .header("proxy_authorization", "Basic Zm9yZ2Vk")
+            .header("proxy_connection", "keep-alive")
+            .header("keep_alive", "timeout=5")
+            .header("transfer_encoding", "chunked")
+            .header("content_length", "999")
+            .header("x-emby-token", "tok-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.version(), Version::HTTP_2);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let info: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(info["client_ip"], "127.0.0.1");
+        assert_eq!(info["client_ip_count"], 1);
+        // When client_ip_header is configured, X-Forwarded-For is NOT emitted.
+        assert_eq!(info["has_xff"], false);
+        assert_eq!(info["has_client_ip_us"], false);
+        assert_eq!(info["has_origin_auth"], false);
+        assert_eq!(info["has_origin_auth_us"], false);
+        assert_eq!(info["has_client_proxy"], false);
+        assert_eq!(info["has_client_proxy_us"], false);
+        assert_eq!(info["has_xf_server"], false);
+        assert_eq!(info["has_cf_v6"], false);
+        assert_eq!(info["has_cluster_ip"], false);
+        assert_eq!(info["has_proxy_auth_us"], false);
+        assert_eq!(info["has_proxy_conn_us"], false);
+        assert_eq!(info["has_keep_alive_us"], false);
+        assert_eq!(info["has_te_us"], false);
+        assert_eq!(info["has_cl_us"], false);
+        assert_eq!(info["xfp"], "https");
+        assert_eq!(info["xfh"], "edge.example.com");
+        assert_eq!(info["token"], "tok-1");
+
+        // HTTP/2 status parity (204, 304, 416), playback auth, body limit, and concurrent streams.
+        assert_eq!(
+            h2_client
+                .get("https://edge.example.com/no-content")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            h2_client
+                .get("https://edge.example.com/not-modified")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(
+            h2_client
+                .get("https://edge.example.com/range-bad")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        assert_eq!(
+            h2_client
+                .get("https://edge.example.com/Videos/42/stream?api_key=h2-allow")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "h2-stream-ok"
+        );
+        assert_eq!(
+            h2_client
+                .get("https://edge.example.com/Videos/42/stream?api_key=h2-deny")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            h2_client
+                .post("https://edge.example.com/upload")
+                .body(vec![b'a'; 100])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let held = shared
+            .snapshot()
+            .body_budget
+            .clone()
+            .try_acquire_many_owned(64)
+            .unwrap();
+        assert_eq!(
+            h2_client
+                .post("https://edge.example.com/upload")
+                .body("hi")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(held);
+        // Concurrent multiplexed HTTP/2 streams on one connection.
+        let (r1, r2) = tokio::join!(
+            h2_client.get("https://edge.example.com/slow-h2").send(),
+            h2_client.get("https://edge.example.com/echo").send(),
+        );
+        assert_eq!(r2.unwrap().status(), StatusCode::OK);
+        assert_eq!(r1.unwrap().text().await.unwrap(), "part1-part2");
+
+        // Raw HTTP/2 client over TLS (ALPN h2): test split Cookies coalescing, conflicting
+        // :authority + Host -> exact 400, and ALPN protocol binding.
+        use rustls::pki_types::pem::PemObject;
+        let mut roots = rustls::RootCertStore::empty();
+        for c in rustls::pki_types::CertificateDer::pem_slice_iter(cert.ca_pem.as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let make_tls_connector = |alpn: Vec<Vec<u8>>| {
+            let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+            cfg.alpn_protocols = alpn;
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        };
+
+        // ALPN binding: h2 ALPN rejects raw HTTP/1.1 bytes (zero upstream hits, connection closes),
+        // and http/1.1 ALPN rejects a real HTTP/2 client handshake/request (zero upstream hits).
+        let hits_before = origin_hits.load(std::sync::atomic::Ordering::SeqCst);
+        let mut h2_raw = make_tls_connector(vec![b"h2".to_vec()])
+            .connect(
+                rustls::pki_types::ServerName::try_from("edge.example.com").unwrap(),
+                TcpStream::connect(https_addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        h2_raw
+            .write_all(b"GET /echo HTTP/1.1\r\nHost: edge.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut closed_buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), h2_raw.read_to_end(&mut closed_buf))
+            .await
+            .unwrap();
+        assert!(!closed_buf.starts_with(b"HTTP/1.1"));
+        assert_eq!(
+            origin_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before
+        );
+
+        let h1_tls_for_h2 = make_tls_connector(vec![b"http/1.1".to_vec()])
+            .connect(
+                rustls::pki_types::ServerName::try_from("edge.example.com").unwrap(),
+                TcpStream::connect(https_addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let h1_h2_failed = match hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(h1_tls_for_h2),
+        )
+        .await
+        {
+            Err(_) => true,
+            Ok((mut bad_sender, bad_conn)) => {
+                tokio::spawn(async move {
+                    let _ = bad_conn.await;
+                });
+                bad_sender
+                    .send_request(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri("https://edge.example.com/echo")
+                            .version(Version::HTTP_2)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(h1_h2_failed, "http/1.1 ALPN must reject HTTP/2 requests");
+        assert_eq!(
+            origin_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before
+        );
+
+        // Raw hyper HTTP/2 client connection for exact :authority + Host and split Cookies.
+        let h2_tls = make_tls_connector(vec![b"h2".to_vec()])
+            .connect(
+                rustls::pki_types::ServerName::try_from("edge.example.com").unwrap(),
+                TcpStream::connect(https_addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let (mut sender, h2_conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(h2_tls),
+        )
+        .await
+        .unwrap();
+        let h2_driver = tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+
+        // Split HTTP/2 Cookie fields are coalesced into one "; "-separated header for HTTP/1.1 upstream.
+        let mut cookie_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://edge.example.com/echo")
+            .version(Version::HTTP_2)
+            .body(Body::empty())
+            .unwrap();
+        cookie_req
+            .headers_mut()
+            .append(header::COOKIE, HeaderValue::from_static("a=1"));
+        cookie_req
+            .headers_mut()
+            .append(header::COOKIE, HeaderValue::from_static("b=2"));
+        let cookie_resp = sender.send_request(cookie_req).await.unwrap();
+        assert_eq!(cookie_resp.status(), StatusCode::OK);
+        let cookie_body = to_bytes(Body::new(cookie_resp.into_body()), 4096)
+            .await
+            .unwrap();
+        let cookie_info: serde_json::Value = serde_json::from_slice(&cookie_body).unwrap();
+        assert_eq!(cookie_info["cookie"], "a=1; b=2");
+        assert_eq!(cookie_info["cookie_count"], 1);
+
+        // Conflicting :authority and Host header -> exact 400 Bad Request.
+        let conflict_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://edge.example.com/echo")
+            .version(Version::HTTP_2)
+            .header(header::HOST, "alt.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let conflict_resp = sender.send_request(conflict_req).await.unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Connection header with underscore alias strips hyphenated/underscored nominated header.
+        let h1_client = tls::tests::https_client_http1(&cert, "edge.example.com", https_addr);
+        let hop_resp = h1_client
+            .get("https://edge.example.com/echo")
+            .header(header::CONNECTION, "x-custom-hop")
+            .header("x_custom_hop", "drop-alias")
+            .send()
+            .await
+            .unwrap();
+        let hop_info: serde_json::Value =
+            serde_json::from_slice(&hop_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(hop_info["has_custom_hop_us"], false);
+
+        // Cross-origin redirect to authorized media host regenerates X-Client-IP and strips auth.
+        let media_resp = h2_client
+            .get("https://edge.example.com/to-media")
+            .header("x-emby-token", "tok-1")
+            .header("authorization", "Bearer tok-1")
+            .header("x-origin-auth", "forged-auth")
+            .header("x-client-proxy", "forged-proxy")
+            .header("range", "bytes=0-127")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(media_resp.version(), Version::HTTP_2);
+        assert_eq!(media_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(!media_resp.headers().contains_key(header::SET_COOKIE));
+        let media_info: serde_json::Value =
+            serde_json::from_slice(&media_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(media_info["client_ip"], "127.0.0.1");
+        assert_eq!(media_info["client_ip_count"], 1);
+        assert_eq!(media_info["has_token"], false);
+        assert_eq!(media_info["has_auth"], false);
+        assert_eq!(media_info["has_origin_auth"], false);
+        assert_eq!(media_info["has_client_proxy"], false);
+        assert_eq!(media_info["has_xff"], false);
+        assert_eq!(media_info["range"], "bytes=0-127");
+
+        // External CDN redirect passes straight through to client.
+        let ext_resp = h2_client
+            .get("https://edge.example.com/to-external")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ext_resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            ext_resp.headers().get(header::LOCATION).unwrap(),
+            "https://cdn.example.net/video?sig=a%2Bb"
+        );
+
+        // Mismatched Host over HTTP/1.1 returns 421.
+        let mismatch = h1_client
+            .get("https://edge.example.com/echo")
+            .header(header::HOST, "alt.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        // Unauthorized SNI rejected at TLS handshake.
+        let bad_sni_client = tls::tests::https_client(&cert, "alt.example.com", https_addr);
+        assert!(
+            bad_sni_client
+                .get("https://alt.example.com/echo")
+                .send()
+                .await
+                .is_err()
+        );
+
+        // Reload to an unauthorized initial upstream (127.0.0.1 is NOT in client_ip_forward_hosts):
+        // initial hop must receive NEITHER X-Client-IP NOR X-Forwarded-For!
+        let unauth_initial = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("redirect_follow_domains = [\"localhost\"]\n", "")
+            .replace(
+                &format!("http://localhost:{}", origin_addr.port()),
+                &format!("http://127.0.0.1:{}", origin_addr.port()),
+            );
+        std::fs::write(&config_path, unauth_initial).unwrap();
+        shared.reload().await.unwrap();
+        let unauth_hop0 = h2_client
+            .get("https://edge.example.com/echo")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_hop0.status(), StatusCode::OK);
+        let hop0_info: serde_json::Value =
+            serde_json::from_slice(&unauth_hop0.bytes().await.unwrap()).unwrap();
+        assert!(hop0_info["client_ip"].is_null());
+        assert_eq!(hop0_info["has_xff"], false);
+
+        // Unauthorized redirect hop also receives neither X-Client-IP nor credentials.
+        let unauth_resp = h2_client
+            .get("https://edge.example.com/to-unauth")
+            .header("x-emby-token", "tok-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::PARTIAL_CONTENT);
+        let unauth_info: serde_json::Value =
+            serde_json::from_slice(&unauth_resp.bytes().await.unwrap()).unwrap();
+        assert!(unauth_info["client_ip"].is_null());
+        assert_eq!(unauth_info["has_xff"], false);
+        assert_eq!(unauth_info["has_token"], false);
+
+        // Reuse existing HTTP/2 connection after reload removes edge.example.com -> 421.
+        let removed_sni = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("[\"edge.example.com\"]", "[\"alt.example.com\"]");
+        std::fs::write(&config_path, removed_sni).unwrap();
+        shared.reload().await.unwrap();
+        let after_reload = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("https://edge.example.com/echo")
+                    .version(Version::HTTP_2)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_reload.status(), StatusCode::MISDIRECTED_REQUEST);
+        drop(sender);
+        h2_driver.abort();
+
+        // Restore edge.example.com and verify graceful shutdown drains an active HTTP/2 stream.
+        let restored = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("[\"alt.example.com\"]", "[\"edge.example.com\"]");
+        std::fs::write(&config_path, restored).unwrap();
+        shared.reload().await.unwrap();
+        let slow_fut = tokio::spawn({
+            let client = tls::tests::https_client(&cert, "edge.example.com", https_addr);
+            async move {
+                client
+                    .get("https://edge.example.com/slow-h2")
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        stop.send(()).unwrap();
+        assert_eq!(slow_fut.await.unwrap(), "part1-part2");
+        server.await.unwrap().unwrap();
+
+        // Plain HTTP listener rejects a real HTTP/2 client (h2c disabled) with zero upstream hits.
+        let (plain_addr, _, plain_handle) =
+            spawn_proxy(test_config(format!("http://{origin_addr}")), None).await;
+        let hits_before = origin_hits.load(std::sync::atomic::Ordering::SeqCst);
+        let h2c_tcp = TcpStream::connect(plain_addr).await.unwrap();
+        let h2c_rejected = match hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(h2c_tcp),
+        )
+        .await
+        {
+            Err(_) => true,
+            Ok((mut bad_sender, bad_conn)) => {
+                tokio::spawn(async move {
+                    let _ = bad_conn.await;
+                });
+                bad_sender
+                    .send_request(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri("http://localhost/echo")
+                            .version(Version::HTTP_2)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(h2c_rejected, "plain HTTP must reject h2c prior knowledge");
+        assert_eq!(
+            origin_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before
+        );
+        plain_handle.abort();
+
+        // Bounded shutdown drain timeout: an incomplete HTTP/2 handshake or unresponsive
+        // HTTP/2 peer cannot block shutdown past the drain deadline.
+        let https2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https2_addr = https2.local_addr().unwrap();
+        let tls_listener2 = tls::TlsListener::new(
+            https2,
+            tls::server_config(shared.clone(), true),
+            Duration::from_secs(5),
+            tls::MAX_HANDSHAKES,
+        )
+        .unwrap();
+        let (stop2, stopped2) = tokio::sync::oneshot::channel::<()>();
+        let server2 = tokio::spawn(serve_with_drain_timeout(
+            shared.clone(),
+            None,
+            Some(tls_listener2),
+            async move {
+                let _ = stopped2.await;
+            },
+            Duration::from_millis(200),
+        ));
+        // Complete TLS with ALPN h2, then stall without sending the HTTP/2 connection preface.
+        let _stalled_h2 = make_tls_connector(vec![b"h2".to_vec()])
+            .connect(
+                rustls::pki_types::ServerName::try_from("edge.example.com").unwrap(),
+                TcpStream::connect(https2_addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let started_shutdown = Instant::now();
+        stop2.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server2)
+            .await
+            .expect("shutdown hung on incomplete HTTP/2 handshake")
+            .unwrap()
+            .unwrap();
+        assert!(started_shutdown.elapsed() >= Duration::from_millis(150));
     }
 }

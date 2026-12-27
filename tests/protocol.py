@@ -496,6 +496,9 @@ allow_private_upstreams = true
         assert any(
             fields.get("bytes_streamed") == 334 and fields.get("complete") is True for fields in event_fields
         ), "stream accounting missing"
+        assert all("client_ip" not in fields for fields in event_fields), (
+            "legacy config must not log client_ip"
+        )
         print(
             "PASS: routing, redirect chains and configured passthrough, byte ranges, HEAD, "
             "request replay, credential isolation, framing, streaming, WebSockets, retention and log redaction"

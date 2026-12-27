@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use axum::http::header::HeaderName;
 use reqwest::Url;
 use serde::Deserialize;
 use std::{
@@ -6,16 +7,35 @@ use std::{
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
+    str::FromStr,
 };
+
+fn deserialize_listen<'de, D>(deserializer: D) -> std::result::Result<Option<SocketAddr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<SocketAddr>()
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub listen: SocketAddr,
+    #[serde(deserialize_with = "deserialize_listen")]
+    pub listen: Option<SocketAddr>,
     // Optional HTTPS listener; all three fields are set together or omitted.
     pub tls_listen: Option<SocketAddr>,
     pub tls_certificate: Option<PathBuf>,
     pub tls_private_key: Option<PathBuf>,
+    // Optional exact DNS hostnames admitted on the HTTPS listener (SNI + Host/:authority).
+    pub tls_allowed_hosts: Option<Vec<String>>,
+    // Optional explicit opt-in for HTTP/2 (ALPN h2) on the HTTPS listener.
+    pub tls_http2: bool,
     pub default_upstream: String,
     pub playback_auth_url: String,
     pub routes: HashMap<String, String>,
@@ -25,6 +45,11 @@ pub struct Config {
     pub redirect_follow_domains: Option<Vec<String>>,
     // Compatibility with v0.3 configurations; cannot be combined with a follow list.
     pub redirect_passthrough_domains: Vec<String>,
+    // Optional single-value canonical client IP forwarding header and authorized exact target hosts.
+    pub client_ip_header: Option<String>,
+    pub client_ip_forward_hosts: Option<Vec<String>>,
+    // Optional additional inbound request headers (and hyphen/underscore aliases) to strip.
+    pub strip_request_headers: Vec<String>,
     pub connect_timeout_seconds: u64,
     pub read_timeout_seconds: u64,
     pub max_request_body_bytes: usize,
@@ -36,10 +61,12 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            listen: "0.0.0.0:80".parse().unwrap(),
+            listen: Some("0.0.0.0:80".parse().unwrap()),
             tls_listen: None,
             tls_certificate: None,
             tls_private_key: None,
+            tls_allowed_hosts: None,
+            tls_http2: false,
             // An unset upstream is invalid; parse() requires an explicit origin.
             default_upstream: String::new(),
             playback_auth_url: String::new(),
@@ -49,6 +76,9 @@ impl Default for Config {
             max_redirects: 10,
             redirect_follow_domains: None,
             redirect_passthrough_domains: Vec::new(),
+            client_ip_header: None,
+            client_ip_forward_hosts: None,
+            strip_request_headers: Vec::new(),
             connect_timeout_seconds: 10,
             read_timeout_seconds: 120,
             max_request_body_bytes: 16 * 1024 * 1024,
@@ -74,16 +104,22 @@ pub fn origin(value: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub fn normalize_host(value: &str) -> Option<String> {
+pub fn parse_authority_host_port(value: &str) -> Option<(String, Option<u16>)> {
     if value.contains('@') || value.is_empty() {
         return None;
     }
     let authority = value.parse::<axum::http::uri::Authority>().ok()?;
     let raw_host = authority.host();
     let suffix = value.strip_prefix(raw_host)?;
-    if !suffix.is_empty() {
-        suffix.strip_prefix(':')?.parse::<u16>().ok()?;
-    }
+    let port = if suffix.is_empty() {
+        None
+    } else {
+        let port_str = suffix.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(port_str.parse::<u16>().ok()?)
+    };
     let host = raw_host
         .strip_suffix('.')
         .unwrap_or(raw_host)
@@ -106,7 +142,34 @@ pub fn normalize_host(value: &str) -> Option<String> {
     {
         return None;
     }
-    Some(host)
+    Some((host, port))
+}
+
+pub fn normalize_host(value: &str) -> Option<String> {
+    parse_authority_host_port(value).map(|(host, _)| host)
+}
+
+pub fn normalize_strict_domain(value: &str) -> Option<String> {
+    if value.contains(':') {
+        return None;
+    }
+    let normalized = normalize_host(value)?;
+    if !matches!(url::Host::parse(&normalized), Ok(url::Host::Domain(_))) {
+        return None;
+    }
+    Some(normalized)
+}
+
+pub fn canonical_header_key(name: &str) -> String {
+    name.bytes()
+        .map(|b| {
+            if b == b'_' {
+                '-'
+            } else {
+                b.to_ascii_lowercase() as char
+            }
+        })
+        .collect()
 }
 
 impl Config {
@@ -182,16 +245,63 @@ impl Config {
         ) {
             (None, None, None) => (),
             (Some(tls_listen), Some(certificate), Some(private_key)) => {
-                anyhow::ensure!(
-                    tls_listen != config.listen,
-                    "tls_listen must differ from listen"
-                );
+                if let Some(listen) = config.listen {
+                    anyhow::ensure!(tls_listen != listen, "tls_listen must differ from listen");
+                }
                 anyhow::ensure!(
                     certificate.is_absolute() && private_key.is_absolute(),
                     "tls_certificate and tls_private_key must be absolute paths"
                 );
             }
             _ => bail!("tls_listen, tls_certificate and tls_private_key must be set together"),
+        }
+        anyhow::ensure!(
+            config.listen.is_some() || config.tls_listen.is_some(),
+            "at least one of listen or tls_listen must be configured"
+        );
+        if let Some(hosts) = &mut config.tls_allowed_hosts {
+            anyhow::ensure!(
+                config.tls_listen.is_some(),
+                "tls_allowed_hosts requires tls_listen, tls_certificate and tls_private_key"
+            );
+            anyhow::ensure!(!hosts.is_empty(), "tls_allowed_hosts must not be empty");
+            normalize_strict_domains(hosts, "tls_allowed_hosts")?;
+        }
+        anyhow::ensure!(
+            !config.tls_http2 || config.tls_listen.is_some(),
+            "tls_http2 requires tls_listen, tls_certificate and tls_private_key"
+        );
+        let client_ip_canonical = match (
+            &mut config.client_ip_header,
+            &mut config.client_ip_forward_hosts,
+        ) {
+            (None, None) => None,
+            (Some(header), Some(hosts)) => {
+                let parsed = validate_client_ip_header(header)?;
+                *header = parsed.as_str().to_owned();
+                anyhow::ensure!(
+                    !hosts.is_empty(),
+                    "client_ip_forward_hosts must not be empty"
+                );
+                normalize_strict_domains(hosts, "client_ip_forward_hosts")?;
+                Some(canonical_header_key(parsed.as_str()))
+            }
+            _ => bail!("client_ip_header and client_ip_forward_hosts must be set together"),
+        };
+        if !config.strip_request_headers.is_empty() {
+            let mut normalized = Vec::with_capacity(config.strip_request_headers.len());
+            for raw in &config.strip_request_headers {
+                let parsed = validate_strip_request_header(raw)?;
+                let canonical = canonical_header_key(parsed.as_str());
+                anyhow::ensure!(
+                    client_ip_canonical.as_deref() != Some(canonical.as_str()),
+                    "strip_request_headers must not include client_ip_header"
+                );
+                normalized.push(canonical);
+            }
+            normalized.sort_unstable();
+            normalized.dedup();
+            config.strip_request_headers = normalized;
         }
         anyhow::ensure!(
             !config.log_directory.is_empty() && !config.log_directory.contains('\0'),
@@ -245,10 +355,75 @@ impl Config {
         ))
     }
 
+    pub fn client_ip_header_name(&self) -> Option<HeaderName> {
+        self.client_ip_header
+            .as_deref()
+            .and_then(|name| HeaderName::from_str(name).ok())
+    }
+
+    pub fn should_forward_client_ip(&self, target: &Url) -> bool {
+        let (Some(_), Some(hosts)) = (&self.client_ip_header, &self.client_ip_forward_hosts) else {
+            return false;
+        };
+        let scheme_ok = target.scheme() == "https"
+            || (self.allow_private_upstreams && target.scheme() == "http");
+        if !scheme_ok {
+            return false;
+        }
+        let Some(host) = target.host_str().and_then(normalize_strict_domain) else {
+            return false;
+        };
+        hosts.binary_search(&host).is_ok()
+    }
+
+    pub fn should_strip_inbound_header(&self, header_name: &str) -> bool {
+        let canonical = canonical_header_key(header_name);
+        if (self.client_ip_header.is_some() || !self.strip_request_headers.is_empty())
+            && (canonical.starts_with("x-forwarded-")
+                || matches!(
+                    canonical.as_str(),
+                    "forwarded"
+                        | "x-real-ip"
+                        | "x-client-ip"
+                        | "client-ip"
+                        | "true-client-ip"
+                        | "cf-connecting-ip"
+                        | "cf-connecting-ipv6"
+                        | "cf-pseudo-ipv4"
+                        | "x-original-forwarded-for"
+                        | "x-cluster-client-ip"
+                        | "fastly-client-ip"
+                        | "fly-client-ip"
+                        | "x-envoy-external-address"
+                        | "x-original-host"
+                        | "host"
+                        | "connection"
+                        | "keep-alive"
+                        | "proxy-authenticate"
+                        | "proxy-authorization"
+                        | "proxy-connection"
+                        | "te"
+                        | "trailer"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "content-length"
+                ))
+        {
+            return true;
+        }
+        if let Some(ip_header) = &self.client_ip_header
+            && canonical == canonical_header_key(ip_header)
+        {
+            return true;
+        }
+        self.strip_request_headers.binary_search(&canonical).is_ok()
+    }
+
     pub fn validate_reload(&self, next: &Self) -> Result<()> {
         for (same, name) in [
             (self.listen == next.listen, "listen"),
             (self.tls_listen == next.tls_listen, "tls_listen"),
+            (self.tls_http2 == next.tls_http2, "tls_http2"),
             (self.log_directory == next.log_directory, "log_directory"),
             (
                 self.log_retention_days == next.log_retention_days,
@@ -270,19 +445,106 @@ impl Config {
 }
 
 fn normalize_redirect_domains(domains: &mut Vec<String>) -> Result<()> {
+    normalize_strict_domains(domains, "redirect")
+}
+
+fn normalize_strict_domains(domains: &mut Vec<String>, context: &str) -> Result<()> {
     for domain in domains.iter_mut() {
-        // This is a DNS suffix policy, not a URL, authority or IP allowlist.
-        anyhow::ensure!(!domain.contains(':'), "invalid redirect domain");
-        let normalized = normalize_host(domain).context("invalid redirect domain")?;
-        anyhow::ensure!(
-            matches!(url::Host::parse(&normalized), Ok(url::Host::Domain(_))),
-            "redirect entries must be DNS domains"
-        );
+        // DNS domain allowlists never accept URLs, ports, wildcards or IP literals.
+        let normalized =
+            normalize_strict_domain(domain).with_context(|| format!("invalid {context} domain"))?;
         *domain = normalized;
     }
     domains.sort_unstable();
     domains.dedup();
     Ok(())
+}
+
+fn validate_header_token(raw: &str, field: &str) -> Result<HeaderName> {
+    anyhow::ensure!(
+        !raw.is_empty() && raw.len() <= 64 && raw.trim() == raw,
+        "invalid {field}: must be a non-empty ASCII HTTP header name"
+    );
+    HeaderName::from_str(raw)
+        .map_err(|_| anyhow::anyhow!("invalid {field}: must be a valid HTTP header name"))
+}
+
+fn validate_client_ip_header(raw: &str) -> Result<HeaderName> {
+    let parsed = validate_header_token(raw, "client_ip_header")?;
+    let canonical = canonical_header_key(parsed.as_str());
+    anyhow::ensure!(
+        !matches!(
+            canonical.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "content-type"
+                | "content-encoding"
+                | "location"
+                | "range"
+                | "if-range"
+                | "user-agent"
+                | "accept"
+                | "accept-encoding"
+                | "accept-language"
+                | "authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-emby-token"
+                | "x-mediabrowser-token"
+                | "x-emby-authorization"
+                | "token"
+                | "forwarded"
+                | "x-forwarded-for"
+                | "x-forwarded-host"
+                | "x-forwarded-proto"
+                | "x-forwarded-port"
+                | "x-real-ip"
+                | "cf-connecting-ip"
+                | "true-client-ip"
+                | "cf-worker"
+                | "cf-ray"
+                | "cf-visitor"
+                | "cdn-loop"
+        ) && !canonical.starts_with("x-emby-proxy-"),
+        "client_ip_header cannot use a reserved protocol, authentication or forwarding header"
+    );
+    Ok(parsed)
+}
+
+fn validate_strip_request_header(raw: &str) -> Result<HeaderName> {
+    let parsed = validate_header_token(raw, "strip_request_headers")?;
+    let canonical = canonical_header_key(parsed.as_str());
+    anyhow::ensure!(
+        !matches!(
+            canonical.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "x-forwarded-for"
+                | "x-forwarded-host"
+                | "x-forwarded-proto"
+                | "x-emby-token"
+        ),
+        "strip_request_headers cannot include HTTP framing, hop-by-hop or proxy-generated headers"
+    );
+    Ok(parsed)
 }
 
 fn matches_redirect_domain(target: &Url, domains: &[String]) -> bool {
@@ -350,6 +612,9 @@ mod tests {
             ".",
             "user@example.com",
             "example.com:bad",
+            "example.com:+443",
+            "example.com:-1",
+            "example.com:",
             "example.com:99999",
             "*.example.com",
             "a..example",
@@ -607,7 +872,7 @@ mod playback_auth_tests {
         assert!(origin("://bad").is_err());
 
         let mut listen_changed = loaded.clone();
-        listen_changed.listen = "127.0.0.1:8080".parse().unwrap();
+        listen_changed.listen = Some("127.0.0.1:8080".parse().unwrap());
         let mut log_dir_changed = loaded.clone();
         log_dir_changed.log_directory = "other-logs".into();
         let mut retention_changed = loaded.clone();
@@ -706,5 +971,200 @@ mod tls_tests {
         let mut renewed = enabled.clone();
         renewed.tls_certificate = Some("/etc/tls/next.pem".into());
         enabled.validate_reload(&renewed).unwrap();
+    }
+
+    #[test]
+    fn strict_tls_http_disable_client_ip_and_strip_header_configs_validate_strictly() {
+        let base = "default_upstream=\"https://origin.example.com\"\n";
+        let plain = Config::parse(base).unwrap();
+        let tls = "tls_listen=\"0.0.0.0:443\"\ntls_certificate=\"/etc/tls/fullchain.pem\"\ntls_private_key=\"/etc/tls/privkey.pem\"\n";
+
+        // Disabling HTTP works with TLS enabled, and fails when no listener remains.
+        let https_only = Config::parse(&format!("{base}listen=\"\"\n{tls}")).unwrap();
+        assert!(https_only.listen.is_none());
+        assert_eq!(https_only.tls_listen, Some("0.0.0.0:443".parse().unwrap()));
+        let err = Config::parse(&format!("{base}listen=\"\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("at least one of listen or tls_listen"),
+            "{err}"
+        );
+        assert!(Config::parse(&format!("{base}listen=\"   \"\n{tls}")).is_err());
+
+        // Switching HTTP listener on/off requires a restart.
+        let both = Config::parse(&format!("{base}{tls}")).unwrap();
+        assert!(both.validate_reload(&https_only).is_err());
+        assert!(https_only.validate_reload(&both).is_err());
+
+        // tls_http2 requires TLS and is restart-only on reload.
+        assert!(
+            Config::parse(&format!("{base}tls_http2=true\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("tls_http2 requires tls_listen")
+        );
+        let h2_enabled =
+            Config::parse(&format!("{base}listen=\"\"\n{tls}tls_http2=true\n")).unwrap();
+        assert!(h2_enabled.tls_http2);
+        assert!(
+            https_only
+                .validate_reload(&h2_enabled)
+                .unwrap_err()
+                .to_string()
+                .contains("tls_http2 requires a service restart")
+        );
+
+        // tls_allowed_hosts requires TLS, must be non-empty, exact DNS domains, and is reloadable.
+        assert!(
+            Config::parse(&format!("{base}tls_allowed_hosts=[\"edge.example.com\"]\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("requires tls_listen")
+        );
+        for bad in [
+            "tls_allowed_hosts=[]\n",
+            "tls_allowed_hosts=[\"*.example.com\"]\n",
+            "tls_allowed_hosts=[\"127.0.0.1\"]\n",
+            "tls_allowed_hosts=[\"[::1]\"]\n",
+            "tls_allowed_hosts=[\"edge.example.com:443\"]\n",
+            "tls_allowed_hosts=[\"https://edge.example.com\"]\n",
+        ] {
+            assert!(
+                Config::parse(&format!("{base}{tls}{bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        let strict = Config::parse(&format!(
+            "{base}listen=\"\"\n{tls}tls_allowed_hosts=[\"EDGE.EXAMPLE.COM.\", \"edge.example.com\", \"alt.example.com\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            strict.tls_allowed_hosts.as_deref().unwrap(),
+            ["alt.example.com", "edge.example.com"]
+        );
+        https_only.validate_reload(&strict).unwrap();
+
+        // client_ip_header + client_ip_forward_hosts are all-or-nothing, reject reserved headers/IPs/wildcards.
+        for bad in [
+            "client_ip_header=\"X-Client-IP\"\n",
+            "client_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\"\"\nclient_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\" X-Client-IP \"\nclient_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\"Bad Header\"\nclient_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\"Host\"\nclient_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\"X-Forwarded-For\"\nclient_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\"CF_Connecting_IP\"\nclient_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\"Cookie\"\nclient_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\"X-Emby-Token\"\nclient_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\"X-Emby-Proxy-Custom\"\nclient_ip_forward_hosts=[\"origin.example.com\"]\n",
+            "client_ip_header=\"X-Client-IP\"\nclient_ip_forward_hosts=[]\n",
+            "client_ip_header=\"X-Client-IP\"\nclient_ip_forward_hosts=[\"*.example.com\"]\n",
+            "client_ip_header=\"X-Client-IP\"\nclient_ip_forward_hosts=[\"198.51.100.1\"]\n",
+            "client_ip_header=\"X-Client-IP\"\nclient_ip_forward_hosts=[\"origin.example.com:443\"]\n",
+        ] {
+            assert!(Config::parse(&format!("{base}{bad}")).is_err(), "{bad}");
+        }
+
+        // strip_request_headers rejects framing, proxy-generated, invalid tokens, and overlap with client_ip_header.
+        for bad in [
+            "strip_request_headers=[\"\"]\n",
+            "strip_request_headers=[\"Bad Header\"]\n",
+            "strip_request_headers=[\"Host\"]\n",
+            "strip_request_headers=[\"Content-Length\"]\n",
+            "strip_request_headers=[\"Transfer_Encoding\"]\n",
+            "strip_request_headers=[\"X-Forwarded-For\"]\n",
+            "strip_request_headers=[\"X_Forwarded_Host\"]\n",
+            "strip_request_headers=[\"X-Forwarded-Proto\"]\n",
+            "strip_request_headers=[\"X-Emby-Token\"]\n",
+            "client_ip_header=\"X-Client-IP\"\nclient_ip_forward_hosts=[\"origin.example.com\"]\nstrip_request_headers=[\"X_Client_IP\"]\n",
+        ] {
+            assert!(Config::parse(&format!("{base}{bad}")).is_err(), "{bad}");
+        }
+
+        let forwarding = Config::parse(&format!(
+            "{base}client_ip_header=\"X-Client-IP\"\nclient_ip_forward_hosts=[\"ORIGIN.EXAMPLE.COM.\", \"media.example.com\"]\nstrip_request_headers=[\"X-Origin-Auth\", \"X_Client_Proxy\", \"x-origin-auth\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            forwarding.client_ip_header_name().unwrap().as_str(),
+            "x-client-ip"
+        );
+        assert_eq!(
+            forwarding.client_ip_forward_hosts.as_deref().unwrap(),
+            ["media.example.com", "origin.example.com"]
+        );
+        assert_eq!(
+            forwarding.strip_request_headers,
+            ["x-client-proxy", "x-origin-auth"]
+        );
+        // Production mode (allow_private_upstreams = false): HTTPS exact host only; HTTP never allowed.
+        assert!(
+            forwarding
+                .should_forward_client_ip(&Url::parse("https://origin.example.com/a").unwrap())
+        );
+        assert!(
+            forwarding
+                .should_forward_client_ip(&Url::parse("https://MEDIA.EXAMPLE.COM.:443/b").unwrap())
+        );
+        assert!(
+            !forwarding
+                .should_forward_client_ip(&Url::parse("http://origin.example.com/a").unwrap())
+        );
+        assert!(
+            !forwarding
+                .should_forward_client_ip(&Url::parse("https://sub.origin.example.com/a").unwrap())
+        );
+        assert!(
+            !forwarding
+                .should_forward_client_ip(&Url::parse("https://other.example.net/a").unwrap())
+        );
+        assert!(
+            !forwarding.should_forward_client_ip(&Url::parse("https://198.51.100.1/a").unwrap())
+        );
+        assert!(
+            !plain.should_forward_client_ip(&Url::parse("https://origin.example.com/a").unwrap())
+        );
+        // Header stripping matches hyphen and underscore variants across forwarding header families.
+        for name in [
+            "x-client-ip",
+            "x_client_ip",
+            "X-Client_IP",
+            "x-origin-auth",
+            "x_origin_auth",
+            "x-client-proxy",
+            "x_client_proxy",
+            "x_forwarded_for",
+            "x-forwarded-server",
+            "x_forwarded_client_ip",
+            "x-original-forwarded-for",
+            "x_cluster_client_ip",
+            "cf_connecting_ip",
+            "cf-connecting-ipv6",
+            "cf_pseudo_ipv4",
+            "x-forwarded-port",
+            "client-ip",
+            "proxy_authorization",
+            "proxy_connection",
+            "keep_alive",
+            "transfer_encoding",
+            "content_length",
+        ] {
+            assert!(forwarding.should_strip_inbound_header(name), "{name}");
+        }
+        assert!(!forwarding.should_strip_inbound_header("x-emby-token"));
+        assert!(!plain.should_strip_inbound_header("x-origin-auth"));
+
+        // Local test mode (allow_private_upstreams = true) allows HTTP to listed hosts.
+        let mut local_fwd = forwarding.clone();
+        local_fwd.allow_private_upstreams = true;
+        assert!(
+            local_fwd
+                .should_forward_client_ip(&Url::parse("http://origin.example.com:8080/a").unwrap())
+        );
+        assert!(
+            !local_fwd.should_forward_client_ip(&Url::parse("http://127.0.0.1:8080/a").unwrap())
+        );
+        plain.validate_reload(&forwarding).unwrap();
     }
 }
